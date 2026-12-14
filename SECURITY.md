@@ -23,6 +23,12 @@ Versions follow CalVer (`YYYY.M.PATCH`, for example `2026.12.4`). Security fixes
 
 All HTTPS requests use rustls with both the built-in WebPKI root set and the operating system's native certificate store (`SSL_CERT_FILE` is respected on Unix). A custom CA bundle can be pinned with `--ca-bundle` or `MEKIKI_CA_BUNDLE`, pointing at a PEM file (capped at 2 MiB; empty or invalid bundles are rejected) that is added as additional root certificates for every outbound client, including `mekiki update` downloads. This is a local configuration knob only: it is never exposed as an MCP tool argument, so the read-only MCP surface gains no filesystem or trust-store capability.
 
+## Hook trusted registries
+
+`mekiki hook` blocks registry overrides (`custom_registry_override`) by default. Users can carve out narrowly scoped exceptions only through the shared local policy file selected with `--policy <path>` or `MEKIKI_POLICY=<path>`; no per-user `hook.toml` is loaded automatically. The custom file replaces the whole embedded policy, so it must be a complete copy of `config/default_policy.toml` with the hook entries added.
+
+Each `[[hook.trusted_registries]]` entry has an `ecosystem`, an `https://` `url_prefix` without user information, and a non-empty `packages` array. URL matching requires the same host and port and is path-boundary aware. An override is allowed only when every override URL is registered and every extracted target package is listed. Unregistered origins, unlisted packages, missing targets, persistent registry poisoning (`pip config set` or `npm config set`), and config-file flags such as `--userconfig` or `--globalconfig` stay blocked. The exception relaxes only the registry-override verdict; typosquat, registry-existence, and remote-URL install checks still run. The policy file is a local configuration knob only and is never exposed as an MCP tool argument, so no remote caller can widen the hook's trust set.
+
 ## GitHub authentication and daemon token
 
 GitHub authentication can use `GITHUB_TOKEN` or `GH_TOKEN`, or the active credentials from `gh auth login`. Without credentials, mekiki falls back to unauthenticated REST requests, limited to 60 requests per hour. GraphQL is unavailable in that fallback, so returned metadata is reduced and rate-limit failures are more likely.

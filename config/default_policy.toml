@@ -37,3 +37,15 @@ slopsquat_max_age_days = 45
 slopsquat_min_downloads = 500
 min_scorecard_warn = 6.0
 copyleft_spdx = ["GPL-2.0", "GPL-3.0", "AGPL-3.0", "SSPL-1.0", "LGPL-2.1", "LGPL-3.0"]
+
+[hook]
+trusted_registries = []
+# Example: permit only the official PyTorch wheel index for these packages.
+# [[hook.trusted_registries]]
+# ecosystem = "pypi"
+# url_prefix = "https://download.pytorch.org/whl/"
+# packages = ["torch", "torchvision", "torchaudio"]
+# [[hook.trusted_registries]]
+# ecosystem = "pypi"
+# url_prefix = "https://data.pyg.org/whl/"
+# packages = ["torch-geometric"]

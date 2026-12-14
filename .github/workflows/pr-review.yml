@@ -1,7 +1,12 @@
 name: PR Review Checklist
 
 on:
-  pull_request_target:
+  # pull_request (not pull_request_target): since December 2, 2026 GitHub's
+  # default Actions event policy blocks pull_request_target in public
+  # repositories, which made every run of this workflow fail at startup with
+  # zero jobs. This job needs no base-branch write token, so plain
+  # pull_request works and is not blocked.
+  pull_request:
     types: [opened, synchronize, reopened]
 
 permissions:
@@ -16,10 +21,10 @@ jobs:
   review-checklist:
     name: Post review checklist
     runs-on: ubuntu-latest
-    # Pwn-request safety: this job deliberately performs NO checkout and runs
-    # NO PR code. It only reads the pull request via the GitHub API, so it is
-    # safe to run on pull_request_target (which grants a write token) and works
-    # for fork PRs.
+    # Safety: this job deliberately performs NO checkout and runs NO PR code.
+    # It only reads the pull request via the GitHub API. On fork PRs the
+    # pull_request event token is read-only, so posting the checklist comment
+    # is skipped with a warning instead of failing the run.
     steps:
       - name: Post or update sticky checklist
         uses: actions/github-script@v9
@@ -197,19 +202,27 @@ jobs:
             const existing = botComment || comments.find((c) => c.body && c.body.includes(marker));
 
             if (existing) {
-              await github.rest.issues.updateComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                comment_id: existing.id,
-                body,
-              });
-              core.info(`Updated sticky review comment ${existing.id}`);
+              try {
+                await github.rest.issues.updateComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  comment_id: existing.id,
+                  body,
+                });
+                core.info(`Updated sticky review comment ${existing.id}`);
+              } catch (error) {
+                core.warning(`Could not update review comment (read-only token on fork PRs): ${error.message}`);
+              }
             } else {
-              const { data: created } = await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: pr.number,
-                body,
-              });
-              core.info(`Created sticky review comment ${created.id}`);
+              try {
+                const { data: created } = await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: pr.number,
+                  body,
+                });
+                core.info(`Created sticky review comment ${created.id}`);
+              } catch (error) {
+                core.warning(`Could not post review comment (read-only token on fork PRs): ${error.message}`);
+              }
             }

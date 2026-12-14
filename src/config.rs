@@ -51,11 +51,25 @@ pub struct RiskPolicy {
     pub min_scorecard_warn: f64,
     pub copyleft_spdx: Vec<String>,
 }
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrustedRegistry {
+    pub ecosystem: String,
+    pub url_prefix: String,
+    pub packages: Vec<String>,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HookPolicy {
+    pub trusted_registries: Vec<TrustedRegistry>,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Policy {
     pub dlp: DlpPolicy,
     pub scoring: Scoring,
     pub risk: RiskPolicy,
+    #[serde(default)]
+    pub hook: HookPolicy,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Scoring {

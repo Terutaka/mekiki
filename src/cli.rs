@@ -5,8 +5,9 @@ use crate::engine::{
     InspectParams, VerifyParams,
 };
 use crate::hook::{
-    BlockedPackage, HookDecision, HookPackage, evaluate_hook_reports, extract_install_plan,
-    format_block_message, format_claude_code_deny, parse_hook_stdin,
+    BlockedPackage, HookDecision, HookPackage, evaluate_hook_reports,
+    extract_install_plan_with_policy, format_block_message, format_claude_code_deny,
+    parse_hook_stdin,
 };
 use crate::mcp::http::{DaemonState, build_router, load_or_create_token, token_file_path};
 use crate::scoring::ScoredCandidate;
@@ -474,7 +475,7 @@ pub async fn run() -> ExitCode {
                 Ok(None) => return ExitCode::SUCCESS,
                 Err(e) => return hook_input_error(&e, fail_closed, &format),
             };
-            let plan = extract_install_plan(&command);
+            let plan = extract_install_plan_with_policy(&command, &engine.cfg.policy.hook);
             if plan.targets.is_empty() && plan.policy_blocks.is_empty() {
                 return ExitCode::SUCCESS;
             }

@@ -61,6 +61,41 @@ Point `MEKIKI_SEARCH_URL` at a SearXNG-compatible instance to reinforce discover
 
 mekiki builds its HTTPS trust from both the built-in WebPKI root set and the operating system's native certificate store, and respects `SSL_CERT_FILE` on Unix. Behind a TLS-intercepting proxy or in an enterprise environment, point `--ca-bundle <path>` (or the `MEKIKI_CA_BUNDLE` environment variable, which the flag overrides) at a PEM file with one or more CA certificates. The bundle is capped at 2 MiB, invalid or empty files are rejected with an error, and the setting applies to every outbound connection including `mekiki update`. It is a local configuration knob only and is never exposed as an MCP tool argument.
 
+## Hook trusted registries (optional)
+
+By default, `mekiki hook` blocks registry overrides such as `--index-url` or `PIP_EXTRA_INDEX_URL` as `custom_registry_override`. When an official distribution origin differs from the default registry, for example PyTorch CUDA wheels (`https://download.pytorch.org/whl/cu124`) or PyG extension packages (`https://data.pyg.org/whl/`), a policy file can allow it, scoped to that origin and to specific packages.
+
+A custom policy replaces the whole embedded default policy. Copy `config/default_policy.toml` and replace `trusted_registries = []` with the required `[[hook.trusted_registries]]` entries, keeping the complete TOML file intact. Files missing `[dlp]`, `[scoring]`, or `[risk]` fail to load. Select the file with the global `--policy <path>` option or with `MEKIKI_POLICY=<path>`; `--policy` takes precedence. No per-user `hook.toml` is loaded automatically.
+
+```sh
+mekiki --policy ./mekiki-policy.toml hook --command 'pip install torch --index-url https://download.pytorch.org/whl/cu124'
+# or
+MEKIKI_POLICY=./mekiki-policy.toml mekiki hook --command 'pip install torch --index-url https://download.pytorch.org/whl/cu124'
+```
+
+Example entries to add to the policy:
+
+```toml
+[[hook.trusted_registries]]
+ecosystem = "pypi"
+url_prefix = "https://download.pytorch.org/whl/"
+packages = ["torch", "torchvision", "torchaudio"]
+
+[[hook.trusted_registries]]
+ecosystem = "pypi"
+url_prefix = "https://data.pyg.org/whl/"
+packages = ["torch-geometric"]
+```
+
+Rules of operation:
+
+- `ecosystem` is the target ecosystem name, `url_prefix` is an `https://` URL prefix without user information, and `packages` is a non-empty array of package names.
+- URL matching requires the same host and port and is path-boundary aware. For example, `https://download.pytorch.org/whl/` covers `/whl/cu124` but not `/whl-evil/cu124` or a look-alike host.
+- An override is allowed only when every override URL in the command is registered and every extracted target package is listed in `packages`. Unregistered origins, unlisted packages, and commands with no extractable target package stay blocked as `custom_registry_override`.
+- Persistent registry poisoning through `pip config set` or `npm config set`, and config-file flags such as `--userconfig` or `--globalconfig`, are never allowed by this exception.
+- The exception only relaxes the registry-override verdict. Every other check still runs, including typosquat detection, registry existence, and the remote-URL install block (`unverified_remote_install`).
+- The policy file is a local configuration knob only and is never exposed as an MCP tool argument.
+
 ## Related documentation
 
 - [SECURITY.md](../SECURITY.md) - threat model and residual limits

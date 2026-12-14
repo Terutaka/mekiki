@@ -1,6 +1,8 @@
+use mekiki::config::{HookPolicy, TrustedRegistry};
 use mekiki::hook::{
     HookPackage, evaluate_hook_reports, extract_command_from_hook_stdin, extract_install_plan,
-    extract_install_targets, format_claude_code_deny, parse_hook_stdin,
+    extract_install_plan_with_policy, extract_install_targets, format_claude_code_deny,
+    parse_hook_stdin,
 };
 use mekiki::verify::{VerifyCheck, VerifyReport, VerifyStatus};
 use std::process::Command;
@@ -461,6 +463,212 @@ fn registry_overrides_and_remote_installs_produce_policy_blocks() {
     let plan = extract_install_plan("npm install ./local ../up /abs file:dep");
     assert!(plan.targets.is_empty());
     assert!(plan.policy_blocks.is_empty());
+}
+
+fn trusted_pypi_policy() -> HookPolicy {
+    HookPolicy {
+        trusted_registries: vec![
+            TrustedRegistry {
+                ecosystem: "pypi".to_owned(),
+                url_prefix: "https://download.pytorch.org/whl/".to_owned(),
+                packages: vec![
+                    "torch".to_owned(),
+                    "torchvision".to_owned(),
+                    "torchaudio".to_owned(),
+                ],
+            },
+            TrustedRegistry {
+                ecosystem: "pypi".to_owned(),
+                url_prefix: "https://data.pyg.org/whl/".to_owned(),
+                packages: vec!["torch-geometric".to_owned()],
+            },
+        ],
+    }
+}
+
+fn has_custom_registry_block(plan: &mekiki::hook::HookPlan) -> bool {
+    plan.policy_blocks.iter().any(|block| {
+        block
+            .risk_flags
+            .contains(&"custom_registry_override".to_owned())
+    })
+}
+
+#[test]
+fn trusted_registry_default_policy_still_blocks_pytorch_index() {
+    let plan = extract_install_plan(
+        "pip install torch --index-url https://download.pytorch.org/whl/cu124",
+    );
+    assert_eq!(plan.targets, vec![pkg("pypi", "torch")]);
+    assert!(has_custom_registry_block(&plan));
+}
+
+#[test]
+fn trusted_registries_allow_scoped_official_pypi_indexes() {
+    let policy = trusted_pypi_policy();
+
+    let plan = extract_install_plan_with_policy(
+        "pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124",
+        &policy,
+    );
+    assert_eq!(
+        plan.targets,
+        vec![pkg("pypi", "torch"), pkg("pypi", "torchvision")]
+    );
+    assert!(plan.policy_blocks.is_empty());
+
+    let plan = extract_install_plan_with_policy(
+        "PIP_EXTRA_INDEX_URL=https://data.pyg.org/whl/ pip install torch_geometric",
+        &policy,
+    );
+    assert_eq!(plan.targets, vec![pkg("pypi", "torch_geometric")]);
+    assert!(plan.policy_blocks.is_empty());
+
+    let plan = extract_install_plan_with_policy(
+        "uvx --index-url https://download.pytorch.org/whl/cu124 torch",
+        &policy,
+    );
+    assert_eq!(plan.targets, vec![pkg("pypi", "torch")]);
+    assert!(plan.policy_blocks.is_empty());
+}
+
+#[test]
+fn trusted_registries_still_block_unlisted_packages_and_urls() {
+    let policy = trusted_pypi_policy();
+
+    let plan = extract_install_plan_with_policy(
+        "pip install torch evil-pkg --index-url https://download.pytorch.org/whl/cu124",
+        &policy,
+    );
+    assert_eq!(
+        plan.targets,
+        vec![pkg("pypi", "torch"), pkg("pypi", "evil-pkg")]
+    );
+    assert!(has_custom_registry_block(&plan));
+
+    let plan = extract_install_plan_with_policy(
+        "pip install torch --index-url https://evil.example/whl/cu124",
+        &policy,
+    );
+    assert_eq!(plan.targets, vec![pkg("pypi", "torch")]);
+    assert!(has_custom_registry_block(&plan));
+}
+
+#[test]
+fn trusted_registries_enforce_url_boundaries_and_extracted_targets() {
+    let policy = trusted_pypi_policy();
+
+    for command in [
+        "pip install torch --index-url HTTPS://DOWNLOAD.PYTORCH.ORG/whl/cu124",
+        "pip install torch --index-url https://download.pytorch.org/whl/cu124/",
+    ] {
+        let plan = extract_install_plan_with_policy(command, &policy);
+        assert!(
+            plan.policy_blocks.is_empty(),
+            "unexpected block for: {command}"
+        );
+    }
+
+    for command in [
+        "pip install torch --index-url https://download.pytorch.org/whl-evil/cu124",
+        "pip install torch --index-url https://download.pytorch.org.evil.example/whl/cu124",
+        "pip install torch --index-url https://user@download.pytorch.org/whl/cu124",
+        "pip install --index-url https://download.pytorch.org/whl/cu124",
+    ] {
+        let plan = extract_install_plan_with_policy(command, &policy);
+        assert!(
+            has_custom_registry_block(&plan),
+            "no policy block for: {command}"
+        );
+    }
+
+    let mut empty_packages = trusted_pypi_policy();
+    empty_packages.trusted_registries[0].packages.clear();
+    let plan = extract_install_plan_with_policy(
+        "pip install torch --index-url https://download.pytorch.org/whl/cu124",
+        &empty_packages,
+    );
+    assert!(has_custom_registry_block(&plan));
+}
+
+#[test]
+fn trusted_registries_reject_non_https_prefixes() {
+    let mut policy = trusted_pypi_policy();
+    policy.trusted_registries[0].url_prefix = "http://download.pytorch.org/whl/".to_owned();
+
+    let plan = extract_install_plan_with_policy(
+        "pip install torch --index-url https://download.pytorch.org/whl/cu124",
+        &policy,
+    );
+    assert_eq!(plan.targets, vec![pkg("pypi", "torch")]);
+    assert!(has_custom_registry_block(&plan));
+}
+
+#[test]
+fn trusted_registries_never_cover_config_poisoning_or_config_file_flags() {
+    let mut policy = trusted_pypi_policy();
+    policy.trusted_registries.push(TrustedRegistry {
+        ecosystem: "npm".to_owned(),
+        url_prefix: "https://registry.npmjs.org/".to_owned(),
+        packages: vec!["react".to_owned()],
+    });
+
+    for command in [
+        "pip config set global.index-url https://download.pytorch.org/whl/cu124",
+        "python3 -m pip config set global.index-url https://download.pytorch.org/whl/cu124",
+        "npm config set registry https://registry.npmjs.org/",
+        "npm install react --registry https://registry.npmjs.org/ --userconfig evil.npmrc",
+        "pnpm install react --registry https://registry.npmjs.org/ --globalconfig /tmp/evil.npmrc",
+    ] {
+        let plan = extract_install_plan_with_policy(command, &policy);
+        assert!(
+            has_custom_registry_block(&plan),
+            "no policy block for: {command}"
+        );
+    }
+}
+
+#[test]
+fn cli_hook_uses_configured_trusted_registries() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy_path = dir.path().join("policy.toml");
+    let mut policy_toml =
+        include_str!("../config/default_policy.toml").replacen("trusted_registries = []", "", 1);
+    policy_toml.push_str(
+        "\n[[hook.trusted_registries]]\n\
+         ecosystem = \"pypi\"\n\
+         url_prefix = \"https://download.pytorch.org/whl/\"\n\
+         packages = [\"torch\", \"torchvision\", \"torchaudio\"]\n",
+    );
+    std::fs::write(&policy_path, policy_toml).unwrap();
+
+    let cache = dir.path().join("cache.db");
+    let out = Command::new(env!("CARGO_BIN_EXE_mekiki"))
+        .arg("--privacy")
+        .arg("offline")
+        .arg("--policy")
+        .arg(&policy_path)
+        .arg("--json")
+        .arg("hook")
+        .arg("--command")
+        .arg("pip install torch --index-url https://download.pytorch.org/whl/cu124")
+        .env("MEKIKI_CACHE", cache)
+        .env_remove("MEKIKI_SEARCH_URL")
+        .env_remove("RUSTXNG_URL")
+        .env_remove("SEARXNG_URL")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(json["allowed"], true);
+    assert_eq!(json["checked"][0]["target"], "torch");
 }
 
 #[test]

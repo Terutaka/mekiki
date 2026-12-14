@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## 2026.12.7
+
+### Added
+
+- `mekiki hook` trusted registries: the shared policy file selected with `--policy <path>` or `MEKIKI_POLICY=<path>` now accepts `[[hook.trusted_registries]]` entries with `ecosystem`, an HTTPS `url_prefix` without user information, and a non-empty `packages` array. Matching registry overrides are allowed only for the listed package names; unregistered origins, unlisted packages, persistent registry poisoning, and config-file override flags stay blocked as `custom_registry_override`, and no other hook check is relaxed. Official wheel hosts such as PyTorch CUDA builds (`https://download.pytorch.org/whl/cu124`) and PyG extensions (`https://data.pyg.org/whl/`) can therefore be enabled without opening the door to arbitrary hosts (issue #20).
+
+### Changed
+
+- Updated `rusqlite` to 0.44.
+
+### Fixed
+
+- Switched the `pr-review.yml` and `labeler.yml` workflows from `pull_request_target` to `pull_request` because GitHub's December 2026 default Actions event policy blocks `pull_request_target` in public repositories, which made both workflows fail at startup with zero jobs.
+
 ## 2026.12.6
 
 ### Fixed

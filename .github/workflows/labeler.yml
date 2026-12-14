@@ -1,7 +1,12 @@
 name: Labeler
 
 on:
-  pull_request_target:
+  # pull_request (not pull_request_target): since December 2, 2026 GitHub's
+  # default Actions event policy blocks pull_request_target in public
+  # repositories, which made every run of this workflow fail at startup with
+  # zero jobs. This job needs no base-branch write token, so plain
+  # pull_request works and is not blocked.
+  pull_request:
     types: [opened, synchronize, reopened]
 
 permissions:

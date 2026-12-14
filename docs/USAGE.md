@@ -61,6 +61,41 @@ $ mekiki compare tokio-rs/tokio BurntSushi/rust-csv
 
 mekiki のHTTPS通信は、組み込みのWebPKIルートとOSの証明書ストアの両方を信頼し、Unixでは `SSL_CERT_FILE` も尊重します。TLS検知プロキシ配下やエンタープライズ環境では、`--ca-bundle <パス>` (または環境変数 `MEKIKI_CA_BUNDLE`、フラグ指定が優先) に1つ以上のCA証明書を含むPEMファイルを指定してください。バンドルは2 MiBまでで、空のファイルや不正なファイルはエラーで拒否されます。この設定は `mekiki update` を含むすべての外向き接続に適用されます。ローカル設定専用であり、MCPツールの引数としては公開されません。
 
+## フックの信頼済みレジストリ個別許可 (任意)
+
+`mekiki hook` は既定で、`--index-url` や `PIP_EXTRA_INDEX_URL` などのレジストリ上書きを `custom_registry_override` としてブロックします。PyTorch の CUDA ホイール (`https://download.pytorch.org/whl/cu124`) や PyG の拡張パッケージ (`https://data.pyg.org/whl/`) のように、公式配布元が既定のレジストリと異なる場合は、ポリシーファイルで配布元と対象パッケージを限定して許可できます。
+
+カスタムポリシーは組み込みの既定ポリシー全体を置き換えます。`config/default_policy.toml` をコピーし、`trusted_registries = []` を必要な `[[hook.trusted_registries]]` エントリに置き換えた完全なTOMLを使ってください。`[dlp]`、`[scoring]`、`[risk]` が欠けたファイルは読み込めません。読み込み先はグローバルオプション `--policy <path>` または環境変数 `MEKIKI_POLICY=<path>` で指定し、`--policy` が優先されます。ユーザーディレクトリの `hook.toml` を自動では読みません。
+
+```sh
+mekiki --policy ./mekiki-policy.toml hook --command 'pip install torch --index-url https://download.pytorch.org/whl/cu124'
+# または
+MEKIKI_POLICY=./mekiki-policy.toml mekiki hook --command 'pip install torch --index-url https://download.pytorch.org/whl/cu124'
+```
+
+ポリシーへ追加するエントリ例:
+
+```toml
+[[hook.trusted_registries]]
+ecosystem = "pypi"
+url_prefix = "https://download.pytorch.org/whl/"
+packages = ["torch", "torchvision", "torchaudio"]
+
+[[hook.trusted_registries]]
+ecosystem = "pypi"
+url_prefix = "https://data.pyg.org/whl/"
+packages = ["torch-geometric"]
+```
+
+動作のルール:
+
+- `ecosystem` は対象のエコシステム名、`url_prefix` はユーザー情報を含まない `https://` のURLプレフィックス、`packages` は空でないパッケージ名の配列です。
+- URLはホストとポートが完全一致し、パス境界で判定されます。たとえば `https://download.pytorch.org/whl/` は `/whl/cu124` を許可しますが、`/whl-evil/cu124` や酷似ホストは許可しません。
+- コマンド内のすべての上書きURLが登録済みで、抽出されたすべての対象パッケージが `packages` に含まれる場合だけ許可されます。未登録の配布元、列挙外のパッケージ、対象パッケージを抽出できないコマンドは `custom_registry_override` のままブロックされます。
+- `pip config set` や `npm config set` による永続的なレジストリ書き換え、`--userconfig` や `--globalconfig` による設定ファイル指定は、この例外では許可されません。
+- この設定が緩めるのはレジストリ上書きの判定だけです。タイポスクワット検出、レジストリ実在確認、リモートURLインストール (`unverified_remote_install`) のブロックなど、ほかの検査はすべてそのまま実行されます。
+- ポリシーファイルはローカル設定専用であり、MCPツールの引数からは指定できません。
+
 ## 関連ドキュメント
 
 - [SECURITY.md](../SECURITY.md) - 脅威モデルと限界

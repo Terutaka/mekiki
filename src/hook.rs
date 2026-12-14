@@ -1,7 +1,9 @@
+use crate::config::HookPolicy;
 use crate::verify::{VerifyReport, VerifyStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
+use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookPackage {
@@ -958,11 +960,19 @@ fn remote_flag_values(args: &[String], flags: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// The first positional a package runner would treat as a package or command;
-/// everything after it belongs to the executed tool.
-fn runner_first_positional(args: &[String], value_options: &[&str]) -> Option<String> {
+/// Package tokens a runner can install: explicit package flags when present,
+/// otherwise the first positional command/package.
+fn runner_scan_tokens(
+    args: &[String],
+    value_options: &[&str],
+    package_flags: &[&str],
+    inline_package_prefixes: &[&str],
+) -> Vec<String> {
+    let mut flag_packages = Vec::new();
+    let mut first_positional = None;
     let mut index = 0;
     let mut skip_next = false;
+    let mut after_ddash = false;
     while index < args.len() {
         let token = &args[index];
         if skip_next {
@@ -970,7 +980,31 @@ fn runner_first_positional(args: &[String], value_options: &[&str]) -> Option<St
             index += 1;
             continue;
         }
+        if after_ddash {
+            if flag_packages.is_empty() {
+                first_positional = Some(token.clone());
+            }
+            break;
+        }
         if token == "--" {
+            after_ddash = true;
+            index += 1;
+            continue;
+        }
+        let inline_package = inline_package_prefixes
+            .iter()
+            .find_map(|prefix| token.strip_prefix(prefix).map(str::to_owned));
+        if let Some(package) = inline_package {
+            flag_packages.push(package);
+            index += 1;
+            continue;
+        }
+        if package_flags.contains(&token.as_str()) {
+            if let Some(package) = args.get(index + 1) {
+                flag_packages.push(package.clone());
+                index += 2;
+                continue;
+            }
             index += 1;
             continue;
         }
@@ -981,9 +1015,16 @@ fn runner_first_positional(args: &[String], value_options: &[&str]) -> Option<St
             index += 1;
             continue;
         }
-        return Some(token.clone());
+        if flag_packages.is_empty() {
+            first_positional = Some(token.clone());
+        }
+        break;
     }
-    None
+    if flag_packages.is_empty() {
+        first_positional.into_iter().collect()
+    } else {
+        flag_packages
+    }
 }
 
 fn push_policy_block(
@@ -1010,6 +1051,165 @@ fn push_policy_block(
     }
 }
 
+fn normalized_policy_package_name(ecosystem: &str, package: &str) -> String {
+    let normalized = package.trim().to_ascii_lowercase();
+    if ecosystem.eq_ignore_ascii_case("pypi") {
+        normalized.replace(['_', '.'], "-")
+    } else {
+        normalized
+    }
+}
+
+fn scan_target_name(ecosystem: &str, token: &str) -> Option<String> {
+    let token = token.trim();
+    if token.is_empty() || is_local_or_remote_spec(token) {
+        return None;
+    }
+    let name = match ecosystem.to_ascii_lowercase().as_str() {
+        "npm" => npm_name_from_token(token)?,
+        "pypi" => python_name_from_token(token)?,
+        "crates" => {
+            if remote_source_in_version(token).is_some() {
+                return None;
+            }
+            strip_cargo_version(token).to_owned()
+        }
+        "go" => {
+            if matches!(token, "./..." | "." | "std" | "all")
+                || remote_source_in_version(token).is_some()
+            {
+                return None;
+            }
+            strip_go_version(token).to_owned()
+        }
+        "rubygems" => strip_redirection_suffix(token).to_owned(),
+        "packagist" => {
+            if token == "php"
+                || token.starts_with("ext-")
+                || token.starts_with("lib-")
+                || token.starts_with("composer-")
+            {
+                return None;
+            }
+            strip_composer_version(token).to_owned()
+        }
+        _ => strip_redirection_suffix(token).to_owned(),
+    };
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+fn path_matches_prefix(prefix_path: &str, candidate_path: &str) -> bool {
+    if prefix_path == "/" {
+        return true;
+    }
+    let prefix = prefix_path.trim_end_matches('/');
+    if prefix.is_empty() {
+        return true;
+    }
+    candidate_path == prefix
+        || candidate_path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn trusted_url_matches(url_prefix: &str, override_url: &str) -> bool {
+    let url_prefix = url_prefix.trim();
+    if !url_prefix
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+        || url_prefix.contains('@')
+    {
+        return false;
+    }
+    let Ok(prefix) = Url::parse(url_prefix) else {
+        return false;
+    };
+    let Ok(candidate) = Url::parse(override_url.trim()) else {
+        return false;
+    };
+    if prefix.scheme() != "https" || candidate.scheme() != "https" {
+        return false;
+    }
+    if !prefix.username().is_empty()
+        || prefix.password().is_some()
+        || !candidate.username().is_empty()
+        || candidate.password().is_some()
+    {
+        return false;
+    }
+    let Some(prefix_host) = prefix.host_str() else {
+        return false;
+    };
+    let Some(candidate_host) = candidate.host_str() else {
+        return false;
+    };
+    prefix_host.eq_ignore_ascii_case(candidate_host)
+        && prefix.port_or_known_default() == candidate.port_or_known_default()
+        && path_matches_prefix(prefix.path(), candidate.path())
+}
+
+fn trusted_registries_cover_segment(
+    ecosystem: &str,
+    override_urls: &[String],
+    scan_tokens: &[String],
+    policy: &HookPolicy,
+) -> bool {
+    if override_urls.is_empty() {
+        return false;
+    }
+    let target_names: Vec<String> = scan_tokens
+        .iter()
+        .filter_map(|token| scan_target_name(ecosystem, token))
+        .collect();
+    if target_names.is_empty() {
+        return false;
+    }
+    let mut allowed_packages = BTreeSet::new();
+    for override_url in override_urls {
+        let mut url_matched = false;
+        for entry in &policy.trusted_registries {
+            if !entry.ecosystem.trim().eq_ignore_ascii_case(ecosystem)
+                || entry.packages.is_empty()
+                || !trusted_url_matches(&entry.url_prefix, override_url)
+            {
+                continue;
+            }
+            url_matched = true;
+            allowed_packages.extend(
+                entry
+                    .packages
+                    .iter()
+                    .map(|package| normalized_policy_package_name(ecosystem, package)),
+            );
+        }
+        if !url_matched {
+            return false;
+        }
+    }
+    target_names
+        .iter()
+        .all(|target| allowed_packages.contains(&normalized_policy_package_name(ecosystem, target)))
+}
+
+fn npm_runner_scan_tokens(args: &[String]) -> Vec<String> {
+    runner_scan_tokens(
+        args,
+        NPM_RUNNER_VALUE_OPTIONS,
+        &["-p", "--package"],
+        &["--package="],
+    )
+}
+
+fn pypi_runner_scan_tokens(args: &[String]) -> Vec<String> {
+    runner_scan_tokens(
+        args,
+        PYPI_RUNNER_VALUE_OPTIONS,
+        &["--from", "--spec", "--with"],
+        &["--from=", "--spec=", "--with="],
+    )
+}
+
 /// Flag installs that bypass the standard registry verification path: custom
 /// registry/index overrides and remote URL or VCS installs. `scan_tokens`
 /// holds the tokens that would be treated as package names.
@@ -1018,34 +1218,55 @@ fn detect_policy_blocks(
     args: &[String],
     scan_tokens: &[String],
     env_overrides: &[String],
+    policy: &HookPolicy,
     blocks: &mut Vec<BlockedPackage>,
     seen: &mut BTreeSet<(String, String)>,
 ) {
+    let mut override_urls = Vec::new();
     for token in env_overrides {
         if let Some((_, value)) = token.split_once('=') {
-            push_policy_block(
-                blocks,
-                seen,
-                ecosystem,
-                value,
-                "custom_registry_override",
-                format!("custom registry override `{token}` bypasses mekiki registry verification"),
-            );
+            override_urls.push(value.trim().to_owned());
         }
     }
     for (index, token) in args.iter().enumerate() {
         if let Some(value) = flag_value(token, args, index, REGISTRY_OVERRIDE_FLAGS) {
-            push_policy_block(
-                blocks,
-                seen,
-                ecosystem,
-                &value,
-                "custom_registry_override",
-                format!(
-                    "custom registry override `{token} {value}` bypasses mekiki registry verification"
-                ),
-            );
+            override_urls.push(value.trim().to_owned());
         }
+    }
+    let registry_override_trusted =
+        trusted_registries_cover_segment(ecosystem, &override_urls, scan_tokens, policy);
+
+    if !registry_override_trusted {
+        for token in env_overrides {
+            if let Some((_, value)) = token.split_once('=') {
+                push_policy_block(
+                    blocks,
+                    seen,
+                    ecosystem,
+                    value,
+                    "custom_registry_override",
+                    format!(
+                        "custom registry override `{token}` bypasses mekiki registry verification"
+                    ),
+                );
+            }
+        }
+        for (index, token) in args.iter().enumerate() {
+            if let Some(value) = flag_value(token, args, index, REGISTRY_OVERRIDE_FLAGS) {
+                push_policy_block(
+                    blocks,
+                    seen,
+                    ecosystem,
+                    &value,
+                    "custom_registry_override",
+                    format!(
+                        "custom registry override `{token} {value}` bypasses mekiki registry verification"
+                    ),
+                );
+            }
+        }
+    }
+    for (index, token) in args.iter().enumerate() {
         if let Some(value) = flag_value(token, args, index, NPM_CONFIG_FILE_FLAGS) {
             push_policy_block(
                 blocks,
@@ -1139,41 +1360,8 @@ fn parse_npm_runner(
     seen: &mut BTreeSet<(String, String)>,
     args: &[String],
 ) {
-    let mut flag_packages: Vec<String> = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        let token = &args[index];
-        if token == "--" {
-            index += 1;
-            continue;
-        }
-        if let Some(value) = token.strip_prefix("--package=").map(str::to_owned) {
-            flag_packages.push(value);
-            index += 1;
-            continue;
-        }
-        if token == "-p" || token == "--package" {
-            if let Some(package) = args.get(index + 1) {
-                flag_packages.push(package.clone());
-                index += 2;
-                continue;
-            }
-            index += 1;
-            continue;
-        }
-        if token.starts_with('-') {
-            index += 1;
-            continue;
-        }
-        if flag_packages.is_empty()
-            && let Some(name) = npm_name_from_token(token)
-        {
-            push_unique(out, seen, "npm", &name);
-        }
-        break;
-    }
-    for package in flag_packages {
-        if let Some(name) = npm_name_from_token(&package) {
+    for token in npm_runner_scan_tokens(args) {
+        if let Some(name) = npm_name_from_token(&token) {
             push_unique(out, seen, "npm", &name);
         }
     }
@@ -1185,50 +1373,8 @@ fn parse_pypi_runner(
     seen: &mut BTreeSet<(String, String)>,
     args: &[String],
 ) {
-    let mut flag_packages: Vec<String> = Vec::new();
-    let mut index = 0;
-    let mut skip_next = false;
-    while index < args.len() {
-        let token = &args[index];
-        if skip_next {
-            skip_next = false;
-            index += 1;
-            continue;
-        }
-        if token == "--" {
-            index += 1;
-            continue;
-        }
-        let inline_flag_package = ["--from=", "--spec=", "--with="]
-            .iter()
-            .find_map(|flag| token.strip_prefix(flag).map(str::to_owned));
-        if let Some(package) = inline_flag_package {
-            flag_packages.push(package);
-            index += 1;
-            continue;
-        }
-        if matches!(token.as_str(), "--from" | "--spec" | "--with") {
-            if let Some(package) = args.get(index + 1) {
-                flag_packages.push(package.clone());
-                index += 2;
-                continue;
-            }
-            index += 1;
-            continue;
-        }
-        if token.starts_with('-') {
-            index += 1;
-            continue;
-        }
-        if flag_packages.is_empty()
-            && let Some(name) = python_name_from_token(token)
-        {
-            push_unique(out, seen, "pypi", &name);
-        }
-        break;
-    }
-    for package in flag_packages {
-        if let Some(name) = python_name_from_token(&package) {
+    for token in pypi_runner_scan_tokens(args) {
+        if let Some(name) = python_name_from_token(&token) {
             push_unique(out, seen, "pypi", &name);
         }
     }
@@ -1359,19 +1505,31 @@ fn is_python_head(head: &str) -> bool {
 /// Scan a command string: parse every shell segment, then recursively scan
 /// the commands hidden behind shell indirection, up to a fixed depth. Env
 /// assignments observed in outer segments stay in scope for inner commands.
-fn scan_command(command: &str, depth: usize, inherited_env: &[String], plan: &mut PlanCollector) {
+fn scan_command(
+    command: &str,
+    depth: usize,
+    inherited_env: &[String],
+    plan: &mut PlanCollector,
+    policy: &HookPolicy,
+) {
     for segment in split_shell_segments(command) {
-        parse_segment(&segment, depth, inherited_env, plan);
+        parse_segment(&segment, depth, inherited_env, plan, policy);
     }
     if depth >= MAX_INDIRECTION_DEPTH {
         return;
     }
     for inner in extract_shell_indirections(command) {
-        scan_command(&inner, depth + 1, inherited_env, plan);
+        scan_command(&inner, depth + 1, inherited_env, plan, policy);
     }
 }
 
-fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &mut PlanCollector) {
+fn parse_segment(
+    segment: &str,
+    depth: usize,
+    inherited_env: &[String],
+    plan: &mut PlanCollector,
+    policy: &HookPolicy,
+) {
     let raw_words = shell_words(segment);
     let mut env_overrides: Vec<String> = inherited_env.to_vec();
     env_overrides.extend(
@@ -1391,11 +1549,18 @@ fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &m
     let head = normalize_command_head(&words[0]);
     let args = &words[1..];
 
-    // `uv --default-index <url>` / `uv --index <url>` persist a registry
-    // override wherever they appear, including before the subcommand.
+    // `uv --default-index <url>` / `uv --index <url>` before the subcommand
+    // hide the install target from this parser, so they always remain blocks.
+    // Flags after `pip install`/`add` are evaluated by the subcommand branch
+    // and can be covered by a scoped trusted registry entry.
     if head == "uv" {
-        for (index, token) in args.iter().enumerate() {
-            if let Some(value) = flag_value(token, args, index, UV_INDEX_OVERRIDE_FLAGS) {
+        let subcommand_end = args
+            .iter()
+            .position(|token| matches!(token.as_str(), "pip" | "add" | "tool"))
+            .unwrap_or(args.len());
+        let global_args = &args[..subcommand_end];
+        for (index, token) in global_args.iter().enumerate() {
+            if let Some(value) = flag_value(token, global_args, index, UV_INDEX_OVERRIDE_FLAGS) {
                 push_policy_block(
                     &mut plan.policy_blocks,
                     &mut plan.policy_seen,
@@ -1413,12 +1578,12 @@ fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &m
     match head.as_str() {
         "sh" | "bash" | "zsh" | "dash" if args[0] == "-c" => {
             if let Some(script) = args.get(1) {
-                scan_command(script, depth + 1, &env_overrides, plan);
+                scan_command(script, depth + 1, &env_overrides, plan, policy);
             }
         }
         "eval" => {
             let script = args.join(" ");
-            scan_command(&script, depth + 1, &env_overrides, plan);
+            scan_command(&script, depth + 1, &env_overrides, plan, policy);
         }
         "npm" | "pnpm" | "yarn" if args[0] == "config" && args.len() >= 2 && args[1] == "set" => {
             detect_config_set_poisoning(
@@ -1445,6 +1610,7 @@ fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &m
                 rest,
                 &positional_args(rest, NPM_VALUE_OPTIONS),
                 &env_overrides,
+                policy,
                 &mut plan.policy_blocks,
                 &mut plan.policy_seen,
             );
@@ -1457,6 +1623,7 @@ fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &m
                 rest,
                 &positional_args(rest, NPM_VALUE_OPTIONS),
                 &env_overrides,
+                policy,
                 &mut plan.policy_blocks,
                 &mut plan.policy_seen,
             );
@@ -1469,6 +1636,7 @@ fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &m
                 rest,
                 &positional_args(rest, NPM_VALUE_OPTIONS),
                 &env_overrides,
+                policy,
                 &mut plan.policy_blocks,
                 &mut plan.policy_seen,
             );
@@ -1491,10 +1659,9 @@ fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &m
             detect_policy_blocks(
                 "npm",
                 rest,
-                &runner_first_positional(rest, NPM_RUNNER_VALUE_OPTIONS)
-                    .into_iter()
-                    .collect::<Vec<_>>(),
+                &npm_runner_scan_tokens(rest),
                 &env_overrides,
+                policy,
                 &mut plan.policy_blocks,
                 &mut plan.policy_seen,
             );
@@ -1505,10 +1672,9 @@ fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &m
             detect_policy_blocks(
                 "npm",
                 rest,
-                &runner_first_positional(rest, NPM_RUNNER_VALUE_OPTIONS)
-                    .into_iter()
-                    .collect::<Vec<_>>(),
+                &npm_runner_scan_tokens(rest),
                 &env_overrides,
+                policy,
                 &mut plan.policy_blocks,
                 &mut plan.policy_seen,
             );
@@ -1519,10 +1685,9 @@ fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &m
             detect_policy_blocks(
                 "npm",
                 rest,
-                &runner_first_positional(rest, NPM_RUNNER_VALUE_OPTIONS)
-                    .into_iter()
-                    .collect::<Vec<_>>(),
+                &npm_runner_scan_tokens(rest),
                 &env_overrides,
+                policy,
                 &mut plan.policy_blocks,
                 &mut plan.policy_seen,
             );
@@ -1537,6 +1702,7 @@ fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &m
                 rest,
                 &scan,
                 &env_overrides,
+                policy,
                 &mut plan.policy_blocks,
                 &mut plan.policy_seen,
             );
@@ -1551,6 +1717,7 @@ fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &m
                 rest,
                 &scan,
                 &env_overrides,
+                policy,
                 &mut plan.policy_blocks,
                 &mut plan.policy_seen,
             );
@@ -1563,6 +1730,7 @@ fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &m
                 rest,
                 &positional_args(rest, PYTHON_VALUE_OPTIONS),
                 &env_overrides,
+                policy,
                 &mut plan.policy_blocks,
                 &mut plan.policy_seen,
             );
@@ -1595,6 +1763,7 @@ fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &m
                 rest,
                 &positional_args(rest, PYTHON_VALUE_OPTIONS),
                 &env_overrides,
+                policy,
                 &mut plan.policy_blocks,
                 &mut plan.policy_seen,
             );
@@ -1607,6 +1776,7 @@ fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &m
                 rest,
                 &positional_args(rest, PYTHON_VALUE_OPTIONS),
                 &env_overrides,
+                policy,
                 &mut plan.policy_blocks,
                 &mut plan.policy_seen,
             );
@@ -1620,10 +1790,9 @@ fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &m
             detect_policy_blocks(
                 "pypi",
                 rest,
-                &runner_first_positional(rest, PYPI_RUNNER_VALUE_OPTIONS)
-                    .into_iter()
-                    .collect::<Vec<_>>(),
+                &pypi_runner_scan_tokens(rest),
                 &env_overrides,
+                policy,
                 &mut plan.policy_blocks,
                 &mut plan.policy_seen,
             );
@@ -1634,10 +1803,9 @@ fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &m
             detect_policy_blocks(
                 "pypi",
                 rest,
-                &runner_first_positional(rest, PYPI_RUNNER_VALUE_OPTIONS)
-                    .into_iter()
-                    .collect::<Vec<_>>(),
+                &pypi_runner_scan_tokens(rest),
                 &env_overrides,
+                policy,
                 &mut plan.policy_blocks,
                 &mut plan.policy_seen,
             );
@@ -1648,10 +1816,9 @@ fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &m
             detect_policy_blocks(
                 "pypi",
                 rest,
-                &runner_first_positional(rest, PYPI_RUNNER_VALUE_OPTIONS)
-                    .into_iter()
-                    .collect::<Vec<_>>(),
+                &pypi_runner_scan_tokens(rest),
                 &env_overrides,
+                policy,
                 &mut plan.policy_blocks,
                 &mut plan.policy_seen,
             );
@@ -1664,6 +1831,7 @@ fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &m
                 rest,
                 &positional_args(rest, PYTHON_VALUE_OPTIONS),
                 &env_overrides,
+                policy,
                 &mut plan.policy_blocks,
                 &mut plan.policy_seen,
             );
@@ -1676,6 +1844,7 @@ fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &m
                 rest,
                 &positional_args(rest, &[]),
                 &env_overrides,
+                policy,
                 &mut plan.policy_blocks,
                 &mut plan.policy_seen,
             );
@@ -1688,6 +1857,7 @@ fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &m
                 rest,
                 &positional_args(rest, RUBY_VALUE_OPTIONS),
                 &env_overrides,
+                policy,
                 &mut plan.policy_blocks,
                 &mut plan.policy_seen,
             );
@@ -1700,6 +1870,7 @@ fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &m
                 rest,
                 &positional_args(rest, RUBY_VALUE_OPTIONS),
                 &env_overrides,
+                policy,
                 &mut plan.policy_blocks,
                 &mut plan.policy_seen,
             );
@@ -1712,6 +1883,7 @@ fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &m
                 rest,
                 &positional_args(rest, &[]),
                 &env_overrides,
+                policy,
                 &mut plan.policy_blocks,
                 &mut plan.policy_seen,
             );
@@ -1734,13 +1906,17 @@ fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &m
     }
 }
 
-pub fn extract_install_plan(command: &str) -> HookPlan {
+pub fn extract_install_plan_with_policy(command: &str, policy: &HookPolicy) -> HookPlan {
     let mut plan = PlanCollector::default();
-    scan_command(command, 0, &[], &mut plan);
+    scan_command(command, 0, &[], &mut plan, policy);
     HookPlan {
         targets: plan.targets,
         policy_blocks: plan.policy_blocks,
     }
+}
+
+pub fn extract_install_plan(command: &str) -> HookPlan {
+    extract_install_plan_with_policy(command, &HookPolicy::default())
 }
 
 pub fn extract_install_targets(command: &str) -> Vec<HookPackage> {
