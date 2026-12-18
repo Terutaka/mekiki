@@ -1556,3 +1556,59 @@ fn cli_parses_update_check_and_yes_flags() {
         _ => panic!("unexpected command"),
     }
 }
+
+#[test]
+fn cli_hook_rejects_unknown_formats() {
+    assert!(Cli::try_parse_from(["mekiki", "hook", "--format", "unknown"]).is_err());
+}
+
+#[test]
+fn cli_setup_selects_client_hooks_and_gemini_mcp() {
+    let setup = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_mekiki"))
+            .args(["--json", "setup"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let snippets = |args: &[&str]| {
+        let out = setup(args);
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let all = snippets(&["--hook"]);
+    assert_eq!(all.as_object().unwrap().len(), 4);
+    for (client, event, matcher) in [
+        ("claude-code", "PreToolUse", "Bash"),
+        ("codex", "PreToolUse", "^Bash$"),
+        ("cursor", "beforeShellExecution", ""),
+        ("gemini-cli", "BeforeTool", "run_shell_command"),
+    ] {
+        let key = format!("{client}-hook");
+        let single = snippets(&["--hook", "--client", client]);
+        assert_eq!(single.as_object().unwrap().len(), 1);
+        assert_eq!(single[&key], all[&key]);
+        let config: serde_json::Value =
+            serde_json::from_str(single[&key].as_str().unwrap().split_once('\n').unwrap().1)
+                .unwrap();
+        let entry = &config["hooks"][event][0];
+        let hook = if client == "cursor" {
+            entry
+        } else {
+            assert_eq!(entry["matcher"], matcher);
+            &entry["hooks"][0]
+        };
+        assert_eq!(hook["command"], format!("mekiki hook --format {client}"));
+    }
+    let desktop = setup(&["--hook", "--client", "claude-desktop"]);
+    assert!(!desktop.status.success());
+    assert!(String::from_utf8_lossy(&desktop.stderr).contains("claude-desktop"));
+    let gemini = snippets(&["--client", "gemini-cli"]);
+    assert_eq!(gemini["gemini-cli"], snippets(&[])["gemini-cli"]);
+    assert!(
+        gemini["gemini-cli"]
+            .as_str()
+            .unwrap()
+            .contains("~/.gemini/settings.json")
+    );
+}

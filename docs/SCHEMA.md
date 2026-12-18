@@ -306,15 +306,15 @@ If the manifest cannot be read or parsed, the CLI exits non-zero with a plain-te
 
 ### `hook` (CLI only)
 
-`mekiki hook` has no MCP tool. It reads the command to inspect either from stdin (one shell command line, or the Claude Code `PreToolUse` JSON document, whose `tool_input.command` field is extracted when present) or from the `--command <command>` CLI flag, which takes precedence over stdin. It extracts package names from install commands across npm, crates, PyPI, RubyGems, Go, Packagist, and NuGet, including the wrapper runners `npx`, `bunx`, `pnpm dlx`, `yarn dlx`, `npm exec`, `pipx`, `uvx`, and `cargo binstall`, and verifies them.
+`mekiki hook` has no MCP tool. It reads the command to inspect either from stdin (one shell command line, or the hook JSON document for Claude Code / Codex / Gemini CLI / Cursor, extracting `tool_input.command`, `tool_input.cmd`, `tool_input.args`, or `command`) or from the `--command <command>` CLI flag, which takes precedence over stdin. It extracts package names from install commands across npm, crates, PyPI, RubyGems, Go, Packagist, and NuGet, including the wrapper runners `npx`, `bunx`, `pnpm dlx`, `yarn dlx`, `npm exec`, `pipx`, `uvx`, and `cargo binstall`, and verifies them. For `pip` / `uv` `-r` / `--requirement` installs, existing regular requirement files up to 2 MiB are inspected (up to 50 packages and nested `-r` depth 4, refusing symlinks); missing files warn in fail-open mode or skip when absent on disk, while symlinks/oversized files block under `--fail-closed`.
 
 Exit-code contract:
 
-| Outcome | Default (`text`) or `--json` | `--format claude-code` |
+| Outcome | Default (`text`) or `--json` | `--format claude-code` / `codex` / `cursor` / `gemini-cli` |
 |---|---|---|
-| Allowed | exit `0` | exit `0` |
-| Blocked | exit `2`; stderr carries a multi-line block message, or with `--json` stdout carries the `HookDecision` document | exit `0`; stdout carries the deny envelope shown under [`hook --format claude-code`](#hook---format-claude-code) |
-| Internal error or malformed hook JSON | exit `0` (fail-open) with a plain-text warning on stderr, no document | exit `0`; with `--fail-closed` a block instead (exit `2`, or the deny envelope under `--format claude-code`) |
+| Allowed | exit `0` | exit `0`; `cursor` emits `{"permission":"allow"}` and `gemini-cli` emits `{"decision":"allow"}` |
+| Blocked | exit `2`; stderr carries a multi-line block message, or with `--json` stdout carries the `HookDecision` document | exit `0`; stdout carries the client-specific deny envelope |
+| Internal error or malformed hook JSON | exit `0` (fail-open) with a plain-text warning on stderr, no document | exit `0`; machine formats emit allow on fail-open or the client deny envelope under `--fail-closed` |
 
 With `--json`, stdout carries one `HookDecision` document:
 
@@ -335,25 +335,29 @@ BlockedPackage:
 | `risk_flags` | array of string, open set | e.g. `typosquatting_suspected`, `target_missing`, `custom_registry_override`, `unverified_remote_install`. Look-alike detection also covers combosquatting (popular names embedded in compound names) and Unicode homoglyph look-alikes, reported through the same open set |
 | `summary` | string | One-line human evidence for the verdict |
 
-With `--strict`, warning-grade signals (such as a close-name match under the deny threshold) deny as well. On an internal error the hook fails open by default: it exits 0 and prints a plain-text warning on stderr. With `--fail-closed`, an internal error is treated as a block instead: exit 2 in the default and `--json` formats, or the deny envelope with exit 0 under `--format claude-code`.
+With `--strict`, warning-grade signals (such as a close-name match under the deny threshold) deny as well. On an internal error the hook fails open by default: it exits 0 and prints a plain-text warning on stderr. With `--fail-closed`, an internal error is treated as a block instead: exit 2 in the default and `--json` formats, or the client deny envelope with exit 0 under machine `--format` modes.
 
-The default block message on stderr is multi-line, starting with `Blocked package installation:` followed by one `- <ecosystem>/<package>: <flags>` line per blocked package; under `--format claude-code` the same text is carried in `permissionDecisionReason`.
+The default block message on stderr is multi-line, starting with `Blocked package installation:` followed by one `- <ecosystem>/<package>: <flags>` line per blocked package (secret-scrubbed, including URL userinfo credentials). Under machine formats the same text is carried in the client's reason field.
 
-### `hook --format claude-code`
+### `hook --format <claude-code|codex|cursor|gemini-cli>`
 
-With `--format claude-code`, stdout carries the Claude Code hook envelope instead of human-readable text:
+With `--format claude-code` or `--format codex`, stdout carries the `PreToolUse` hook envelope instead of human-readable text:
 
 ```json
 {
   "hookSpecificOutput": {
     "hookEventName": "PreToolUse",
     "permissionDecision": "deny",
-    "permissionDecisionReason": "npm package `lodahs` closely resembles popular package `lodash` (typosquatting)"
+    "permissionDecisionReason": "Blocked package installation:\n- npm/lodahs: typosquatting_suspected"
   }
 }
 ```
 
-`permissionDecision` is `deny` (blocked; the process still exits `0`, as Claude Code reads the decision from the envelope) or `allow` (exit code `0`). `permissionDecisionReason` carries the same multi-line block message that the default format writes to stderr.
+`permissionDecision` is `deny` (blocked; the process still exits `0`, as Claude Code and Codex read the decision from the envelope) or `allow` (exit code `0`).
+
+With `--format cursor`, stdout carries `{"permission":"allow"}` on allow or `{"permission":"deny","user_message":"...","agent_message":"..."}` on deny (exit code `0`).
+
+With `--format gemini-cli` (or `gemini`), stdout carries `{"decision":"allow"}` on allow or `{"decision":"deny","reason":"...","systemMessage":"..."}` on deny (exit code `0`).
 
 ## SARIF 2.1.0 output for `audit --sarif`
 

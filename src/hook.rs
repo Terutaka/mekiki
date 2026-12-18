@@ -28,8 +28,16 @@ pub struct HookDecision {
     pub checked: Vec<VerifyReport>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookManifestRef {
+    pub ecosystem: String,
+    pub path: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HookPlan {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manifest_files: Vec<HookManifestRef>,
     pub targets: Vec<HookPackage>,
     pub policy_blocks: Vec<BlockedPackage>,
 }
@@ -842,6 +850,8 @@ const REGISTRY_OVERRIDE_FLAGS: &[&str] = &[
     "--default-index",
 ];
 
+const PYTHON_REGISTRY_OVERRIDE_FLAGS: &[&str] = &["--find-links", "-f"];
+
 /// npm/pnpm config files that can silently redirect the registry.
 const NPM_CONFIG_FILE_FLAGS: &[&str] = &["--userconfig", "--globalconfig"];
 
@@ -853,6 +863,7 @@ const REGISTRY_OVERRIDE_ENV_KEYS: &[&str] = &[
     "npm_config_registry",
     "PIP_INDEX_URL",
     "PIP_EXTRA_INDEX_URL",
+    "PIP_FIND_LINKS",
     "UV_INDEX_URL",
     "UV_DEFAULT_INDEX",
 ];
@@ -913,10 +924,7 @@ fn npm_alias_target(token: &str) -> Option<&str> {
     Some(&token[index + "@npm:".len()..])
 }
 
-/// Resolve a raw npm package token to the name to verify: the alias target
-/// for `alias@npm:real`, otherwise the plain name once the version is
-/// stripped. `None` when the version part points at a remote source — the
-/// token is then a policy block, never a verify target.
+/// Resolves npm aliases and excludes remote sources handled by policy.
 fn npm_name_from_token(token: &str) -> Option<String> {
     if remote_source_in_version(token).is_some() {
         return None;
@@ -1035,7 +1043,7 @@ fn push_policy_block(
     risk_flag: &str,
     summary: String,
 ) {
-    let package = package.trim();
+    let package = crate::security::scrub_secrets(package.trim());
     if package.is_empty() {
         return;
     }
@@ -1043,10 +1051,10 @@ fn push_policy_block(
     if seen.insert(key) {
         blocks.push(BlockedPackage {
             ecosystem: ecosystem.to_owned(),
-            package: package.to_owned(),
+            package,
             status: VerifyStatus::Fail,
             risk_flags: vec![risk_flag.to_owned()],
-            summary,
+            summary: crate::security::scrub_secrets(&summary),
         });
     }
 }
@@ -1228,13 +1236,26 @@ fn detect_policy_blocks(
             override_urls.push(value.trim().to_owned());
         }
     }
+    let is_pypi = ecosystem.eq_ignore_ascii_case("pypi");
     for (index, token) in args.iter().enumerate() {
-        if let Some(value) = flag_value(token, args, index, REGISTRY_OVERRIDE_FLAGS) {
+        if let Some(value) = flag_value(token, args, index, REGISTRY_OVERRIDE_FLAGS).or_else(|| {
+            is_pypi
+                .then(|| flag_value(token, args, index, PYTHON_REGISTRY_OVERRIDE_FLAGS))
+                .flatten()
+        }) {
             override_urls.push(value.trim().to_owned());
         }
     }
-    let registry_override_trusted =
-        trusted_registries_cover_segment(ecosystem, &override_urls, scan_tokens, policy);
+    let has_pypi_requirement_file = is_pypi
+        && args.iter().any(|t| {
+            t == "-r"
+                || t == "--requirement"
+                || t.starts_with("--requirement=")
+                || t.starts_with("-r=")
+                || (t.starts_with("-r") && t.len() > 2)
+        });
+    let registry_override_trusted = !has_pypi_requirement_file
+        && trusted_registries_cover_segment(ecosystem, &override_urls, scan_tokens, policy);
 
     if !registry_override_trusted {
         for token in env_overrides {
@@ -1252,7 +1273,13 @@ fn detect_policy_blocks(
             }
         }
         for (index, token) in args.iter().enumerate() {
-            if let Some(value) = flag_value(token, args, index, REGISTRY_OVERRIDE_FLAGS) {
+            if let Some(value) =
+                flag_value(token, args, index, REGISTRY_OVERRIDE_FLAGS).or_else(|| {
+                    is_pypi
+                        .then(|| flag_value(token, args, index, PYTHON_REGISTRY_OVERRIDE_FLAGS))
+                        .flatten()
+                })
+            {
                 push_policy_block(
                     blocks,
                     seen,
@@ -1428,14 +1455,33 @@ fn parse_cargo(out: &mut Vec<HookPackage>, seen: &mut BTreeSet<(String, String)>
     }
 }
 
-fn parse_python(
-    out: &mut Vec<HookPackage>,
-    seen: &mut BTreeSet<(String, String)>,
-    args: &[String],
-) {
+fn parse_python(plan: &mut PlanCollector, args: &[String], requirements: bool) {
+    if requirements {
+        let mut tokens = args.iter().map(String::as_str);
+        while let Some(token) = tokens.next() {
+            let path = match token {
+                "--" => break,
+                "-r" | "--requirement" => tokens.next(),
+                flag if takes_option_value(flag, PYTHON_VALUE_OPTIONS) => {
+                    tokens.next();
+                    continue;
+                }
+                _ => token
+                    .strip_prefix("--requirement=")
+                    .or_else(|| token.strip_prefix("-r="))
+                    .or_else(|| token.strip_prefix("-r")),
+            };
+            if let Some(path) = path.filter(|p| !p.is_empty()) {
+                plan.manifest_files.push(HookManifestRef {
+                    ecosystem: "pypi".to_owned(),
+                    path: path.to_owned(),
+                });
+            }
+        }
+    }
     for token in positional_args(args, PYTHON_VALUE_OPTIONS) {
         if let Some(name) = python_name_from_token(&token) {
-            push_unique(out, seen, "pypi", &name);
+            push_unique(&mut plan.targets, &mut plan.seen, "pypi", &name);
         }
     }
 }
@@ -1477,6 +1523,7 @@ fn parse_composer(
 
 #[derive(Default)]
 struct PlanCollector {
+    manifest_files: Vec<HookManifestRef>,
     targets: Vec<HookPackage>,
     seen: BTreeSet<(String, String)>,
     policy_blocks: Vec<BlockedPackage>,
@@ -1734,7 +1781,7 @@ fn parse_segment(
                 &mut plan.policy_blocks,
                 &mut plan.policy_seen,
             );
-            parse_python(&mut plan.targets, &mut plan.seen, rest);
+            parse_python(plan, rest, true);
         }
         h if is_python_head(h)
             && args.len() >= 4
@@ -1767,7 +1814,7 @@ fn parse_segment(
                 &mut plan.policy_blocks,
                 &mut plan.policy_seen,
             );
-            parse_python(&mut plan.targets, &mut plan.seen, rest);
+            parse_python(plan, rest, true);
         }
         "uv" if args.len() >= 2 && args[0] == "pip" && args[1] == "install" => {
             let rest = &args[2..];
@@ -1780,7 +1827,7 @@ fn parse_segment(
                 &mut plan.policy_blocks,
                 &mut plan.policy_seen,
             );
-            parse_python(&mut plan.targets, &mut plan.seen, rest);
+            parse_python(plan, rest, true);
         }
         "uv" if args.len() >= 2
             && args[0] == "tool"
@@ -1835,7 +1882,7 @@ fn parse_segment(
                 &mut plan.policy_blocks,
                 &mut plan.policy_seen,
             );
-            parse_python(&mut plan.targets, &mut plan.seen, rest);
+            parse_python(plan, rest, head == "uv");
         }
         "go" if matches!(args[0].as_str(), "get" | "install") => {
             let rest = &args[1..];
@@ -1911,6 +1958,7 @@ pub fn extract_install_plan_with_policy(command: &str, policy: &HookPolicy) -> H
     scan_command(command, 0, &[], &mut plan, policy);
     HookPlan {
         targets: plan.targets,
+        manifest_files: plan.manifest_files,
         policy_blocks: plan.policy_blocks,
     }
 }
@@ -2016,7 +2064,7 @@ pub fn format_block_message(decision: &HookDecision) -> String {
             package.ecosystem, package.package, flags
         ));
     }
-    out
+    crate::security::scrub_secrets(&out)
 }
 
 pub fn format_claude_code_deny(decision: &HookDecision) -> String {

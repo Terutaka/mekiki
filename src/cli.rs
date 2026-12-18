@@ -147,7 +147,7 @@ pub enum Command {
         strict: bool,
         #[arg(long)]
         fail_closed: bool,
-        #[arg(long, default_value = "text")]
+        #[arg(long, default_value = "text", value_parser = ["text","claude-code","codex","cursor","gemini-cli","gemini"])]
         format: String,
     },
     /// Print ready-to-paste MCP setup snippets for supported clients
@@ -472,12 +472,43 @@ pub async fn run() -> ExitCode {
             };
             let command = match parse_hook_stdin(&raw) {
                 Ok(Some(c)) => c,
-                Ok(None) => return ExitCode::SUCCESS,
+                Ok(None) => return hook_allow(&format),
                 Err(e) => return hook_input_error(&e, fail_closed, &format),
             };
-            let plan = extract_install_plan_with_policy(&command, &engine.cfg.policy.hook);
+            let mut plan = extract_install_plan_with_policy(&command, &engine.cfg.policy.hook);
+            let mut seen: std::collections::BTreeSet<_> = plan
+                .targets
+                .iter()
+                .filter(|t| t.ecosystem == "pypi")
+                .map(|t| t.package.to_ascii_lowercase())
+                .collect();
+            let mut manifest_errors = Vec::new();
+            let mut manifest_visited = std::collections::BTreeSet::new();
+            let mut manifest_loaded = LoadedHookRequirements::default();
+            for manifest in &plan.manifest_files {
+                collect_hook_requirements(
+                    std::path::Path::new(&manifest.path),
+                    0,
+                    &mut manifest_visited,
+                    &mut manifest_loaded,
+                    &mut manifest_errors,
+                );
+            }
+            plan.targets.extend(
+                manifest_loaded
+                    .targets
+                    .into_iter()
+                    .filter(|t| seen.insert(t.package.to_ascii_lowercase())),
+            );
+            plan.policy_blocks.extend(manifest_loaded.policy_blocks);
+            for err in manifest_errors {
+                if fail_closed {
+                    return hook_input_error(&err, true, &format);
+                }
+                eprintln!("warning: {err}");
+            }
             if plan.targets.is_empty() && plan.policy_blocks.is_empty() {
-                return ExitCode::SUCCESS;
+                return hook_allow(&format);
             }
             let reports = match verify_hook_packages(&engine, plan.targets).await {
                 Ok(r) => r,
@@ -488,28 +519,7 @@ pub async fn run() -> ExitCode {
             let mut decision = evaluate_hook_reports(reports, strict, fail_closed);
             decision.blocked.extend(plan.policy_blocks);
             decision.allowed = decision.blocked.is_empty();
-            if decision.allowed {
-                if json {
-                    match serde_json::to_string_pretty(&decision) {
-                        Ok(text) => println!("{text}"),
-                        Err(e) => return fail(&e.to_string()),
-                    }
-                }
-                ExitCode::SUCCESS
-            } else if format.eq_ignore_ascii_case("claude-code") {
-                println!("{}", format_claude_code_deny(&decision));
-                ExitCode::SUCCESS
-            } else {
-                if json {
-                    match serde_json::to_string_pretty(&decision) {
-                        Ok(text) => println!("{text}"),
-                        Err(e) => return fail(&e.to_string()),
-                    }
-                } else {
-                    eprint!("{}", format_block_message(&decision));
-                }
-                ExitCode::from(2)
-            }
+            emit_hook_decision(&decision, &format, json)
         }
         Command::Audit { path, sarif, limit } => {
             let metadata = match std::fs::metadata(&path) {
@@ -577,41 +587,26 @@ pub async fn run() -> ExitCode {
                 Err(e) => fail(&scrub_secrets(&e.to_string())),
             }
         }
-        Command::Setup { client, hook } => {
-            if hook {
-                let snippet = claude_code_hook_snippet();
+        Command::Setup { client, hook } => match setup_snippets(&client, hook) {
+            Ok(snippets) => {
                 if json {
-                    let payload = serde_json::json!({ "claude-code-hook": snippet });
-                    match serde_json::to_string_pretty(&payload) {
+                    let map: serde_json::Map<String, serde_json::Value> = snippets
+                        .into_iter()
+                        .map(|(k, v)| (k.to_owned(), serde_json::Value::String(v)))
+                        .collect();
+                    match serde_json::to_string_pretty(&serde_json::Value::Object(map)) {
                         Ok(text) => println!("{text}"),
                         Err(e) => return fail(&e.to_string()),
                     }
                 } else {
-                    println!("=== claude-code-hook ===\n{snippet}\n");
-                }
-                return ExitCode::SUCCESS;
-            }
-            match setup_snippets(&client) {
-                Ok(snippets) => {
-                    if json {
-                        let map: serde_json::Map<String, serde_json::Value> = snippets
-                            .into_iter()
-                            .map(|(k, v)| (k.to_owned(), serde_json::Value::String(v)))
-                            .collect();
-                        match serde_json::to_string_pretty(&serde_json::Value::Object(map)) {
-                            Ok(text) => println!("{text}"),
-                            Err(e) => return fail(&e.to_string()),
-                        }
-                    } else {
-                        for (name, snippet) in &snippets {
-                            println!("=== {name} ===\n{snippet}\n");
-                        }
+                    for (name, snippet) in &snippets {
+                        println!("=== {name} ===\n{snippet}\n");
                     }
-                    ExitCode::SUCCESS
                 }
-                Err(e) => fail(&e),
+                ExitCode::SUCCESS
             }
-        }
+            Err(e) => fail(&e),
+        },
         Command::Cache { action } => match action {
             CacheAction::Stats => match engine.cache.stats() {
                 Ok(s) => {
@@ -754,13 +749,294 @@ fn read_hook_stdin() -> Result<String, String> {
     Ok(input)
 }
 
-/// Handle hook input and verification errors. Fail-open (default) logs a
-/// warning and allows; fail-closed emits a block decision (deny JSON with
-/// exit 0 for claude-code, stderr message with exit 2 otherwise).
+#[derive(Default)]
+struct LoadedHookRequirements {
+    targets: Vec<HookPackage>,
+    policy_blocks: Vec<BlockedPackage>,
+}
+
+fn requirements_option_arg<'a>(line: &'a str, flags: &[&str]) -> Option<&'a str> {
+    for flag in flags {
+        if let Some(rest) = line.strip_prefix(flag) {
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                let val = after_eq.trim();
+                return (!val.is_empty()).then_some(val);
+            }
+            if rest.chars().next().is_some_and(char::is_whitespace) {
+                let val = rest.trim();
+                return (!val.is_empty()).then_some(val);
+            }
+        }
+    }
+    None
+}
+
+fn is_remote_req_source(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    lower.contains("://")
+        || lower.starts_with("git+")
+        || lower.starts_with("hg+")
+        || lower.starts_with("svn+")
+        || lower.starts_with("bzr+")
+        || lower.starts_with("file:")
+}
+
+fn read_requirements_checked(path: &std::path::Path) -> Result<Option<String>, String> {
+    use std::io::Read;
+
+    let read_error = |e: std::io::Error| {
+        format!(
+            "failed to read requirements: {}",
+            scrub_secrets(&e.to_string())
+        )
+    };
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(read_error(e)),
+    };
+    if !metadata.is_file() {
+        return Err("requirements must be a regular file, not a symlink or directory".into());
+    }
+    let limit = audit_file_size_limit(std::path::Path::new("requirements.txt")) as u64;
+    let too_large = "requirements file exceeds 2 MiB limit";
+    if metadata.len() > limit {
+        return Err(too_large.into());
+    }
+    let mut content = String::new();
+    std::fs::File::open(path)
+        .map_err(read_error)?
+        .take(limit + 1)
+        .read_to_string(&mut content)
+        .map_err(read_error)?;
+    if content.len() as u64 > limit {
+        return Err(too_large.into());
+    }
+    Ok(Some(content))
+}
+
+fn logical_requirements_lines(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for raw in content.lines() {
+        let trimmed_end = raw.trim_end_matches('\r');
+        if let Some(prefix) = trimmed_end.strip_suffix('\\') {
+            current.push_str(prefix);
+        } else {
+            current.push_str(trimmed_end);
+            out.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+fn strip_requirements_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'#' && (idx == 0 || bytes[idx - 1].is_ascii_whitespace()) {
+            return line[..idx].trim();
+        }
+    }
+    line.trim()
+}
+
+fn collect_hook_requirements(
+    path: &std::path::Path,
+    depth: usize,
+    visited: &mut std::collections::BTreeSet<std::path::PathBuf>,
+    out: &mut LoadedHookRequirements,
+    errors: &mut Vec<String>,
+) {
+    const MAX_REQ_DEPTH: usize = 4;
+    const MAX_REQ_TARGETS: usize = 50;
+
+    let path_str = path.to_string_lossy();
+    if is_remote_req_source(&path_str) {
+        out.policy_blocks.push(BlockedPackage {
+            ecosystem: "pypi".to_owned(),
+            package: scrub_secrets(&path_str),
+            status: VerifyStatus::Fail,
+            risk_flags: vec!["unverified_remote_install".to_owned()],
+            summary: format!(
+                "remote requirements `{}` bypasses mekiki registry verification",
+                scrub_secrets(&path_str)
+            ),
+        });
+        return;
+    }
+    if depth > MAX_REQ_DEPTH {
+        errors.push(format!(
+            "requirements include depth exceeded limit ({MAX_REQ_DEPTH})"
+        ));
+        return;
+    }
+    if out.targets.len() >= MAX_REQ_TARGETS {
+        return;
+    }
+    let content = match read_requirements_checked(path) {
+        Ok(Some(c)) => c,
+        Ok(None) => return,
+        Err(e) => {
+            errors.push(e);
+            return;
+        }
+    };
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(canonical) {
+        return;
+    }
+
+    let logical = logical_requirements_lines(&content);
+    let normalized_content = logical.join("\n");
+    let remaining = MAX_REQ_TARGETS.saturating_sub(out.targets.len());
+    match crate::audit::parse_manifest_counted("requirements.txt", &normalized_content, remaining) {
+        Ok(parsed) => {
+            out.targets
+                .extend(parsed.targets.into_iter().map(|t| HookPackage {
+                    ecosystem: t.ecosystem,
+                    package: t.package,
+                }));
+            if parsed.truncated_count > 0 {
+                errors.push(format!(
+                    "requirements file truncated ({} additional package(s) skipped at {MAX_REQ_TARGETS}-package hook limit)",
+                    parsed.truncated_count
+                ));
+            }
+        }
+        Err(e) => errors.push(e),
+    }
+
+    let parent_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+    for raw_line in &logical {
+        let line = strip_requirements_comment(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(nested) = requirements_option_arg(line, &["-r", "--requirement"]) {
+            let nested = nested.trim_matches(|c| c == '"' || c == '\'');
+            if is_remote_req_source(nested) {
+                out.policy_blocks.push(BlockedPackage {
+                    ecosystem: "pypi".to_owned(),
+                    package: scrub_secrets(nested),
+                    status: VerifyStatus::Fail,
+                    risk_flags: vec!["unverified_remote_install".to_owned()],
+                    summary: format!(
+                        "remote requirements `{}` bypasses mekiki registry verification",
+                        scrub_secrets(nested)
+                    ),
+                });
+            } else {
+                let nested_path = match parent_dir {
+                    Some(dir) if !std::path::Path::new(nested).is_absolute() => dir.join(nested),
+                    _ => std::path::PathBuf::from(nested),
+                };
+                collect_hook_requirements(&nested_path, depth + 1, visited, out, errors);
+            }
+            continue;
+        }
+        if let Some(override_url) = requirements_option_arg(
+            line,
+            &[
+                "-i",
+                "--index-url",
+                "--extra-index-url",
+                "-f",
+                "--find-links",
+            ],
+        ) {
+            out.policy_blocks.push(BlockedPackage {
+                ecosystem: "pypi".to_owned(),
+                package: scrub_secrets(override_url),
+                status: VerifyStatus::Fail,
+                risk_flags: vec!["custom_registry_override".to_owned()],
+                summary: format!(
+                    "custom registry override `{}` in requirements file bypasses mekiki registry verification",
+                    scrub_secrets(override_url)
+                ),
+            });
+            continue;
+        }
+        if let Some(editable) = requirements_option_arg(line, &["-e", "--editable"])
+            && is_remote_req_source(editable)
+        {
+            out.policy_blocks.push(BlockedPackage {
+                ecosystem: "pypi".to_owned(),
+                package: scrub_secrets(editable),
+                status: VerifyStatus::Fail,
+                risk_flags: vec!["unverified_remote_install".to_owned()],
+                summary: format!(
+                    "remote URL install `{}` in requirements file bypasses mekiki registry verification",
+                    scrub_secrets(editable)
+                ),
+            });
+            continue;
+        }
+        if !line.starts_with('-')
+            && (is_remote_req_source(line)
+                || line
+                    .split_once(" @ ")
+                    .is_some_and(|(_, src)| is_remote_req_source(src)))
+        {
+            out.policy_blocks.push(BlockedPackage {
+                ecosystem: "pypi".to_owned(),
+                package: scrub_secrets(line),
+                status: VerifyStatus::Fail,
+                risk_flags: vec!["unverified_remote_install".to_owned()],
+                summary: format!(
+                    "remote URL install `{}` in requirements file bypasses mekiki registry verification",
+                    scrub_secrets(line)
+                ),
+            });
+        }
+    }
+}
+
+fn hook_allow(format: &str) -> ExitCode {
+    match format {
+        "cursor" => println!("{}", serde_json::json!({"permission":"allow"})),
+        "gemini-cli" | "gemini" => println!("{}", serde_json::json!({"decision":"allow"})),
+        _ => {}
+    }
+    ExitCode::SUCCESS
+}
+
+fn emit_hook_decision(decision: &HookDecision, format: &str, json: bool) -> ExitCode {
+    if format == "text" && json {
+        match serde_json::to_string_pretty(decision) {
+            Ok(text) => println!("{text}"),
+            Err(e) => return fail(&e.to_string()),
+        }
+    } else if decision.allowed {
+        return hook_allow(format);
+    } else {
+        let message = format_block_message(decision);
+        match format {
+            "claude-code" | "codex" => println!("{}", format_claude_code_deny(decision)),
+            "cursor" => println!(
+                "{}",
+                serde_json::json!({"permission":"deny","user_message":message,"agent_message":message})
+            ),
+            "gemini-cli" | "gemini" => println!(
+                "{}",
+                serde_json::json!({"decision":"deny","reason":message,"systemMessage":message})
+            ),
+            _ => eprint!("{message}"),
+        }
+    }
+    if format == "text" && !decision.allowed {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 fn hook_input_error(message: &str, fail_closed: bool, format: &str) -> ExitCode {
     if !fail_closed {
         eprintln!("warning: {message}");
-        return ExitCode::SUCCESS;
+        return hook_allow(format);
     }
     let decision = HookDecision {
         allowed: false,
@@ -774,13 +1050,7 @@ fn hook_input_error(message: &str, fail_closed: bool, format: &str) -> ExitCode 
         warnings: Vec::new(),
         checked: Vec::new(),
     };
-    if format.eq_ignore_ascii_case("claude-code") {
-        println!("{}", format_claude_code_deny(&decision));
-        ExitCode::SUCCESS
-    } else {
-        eprint!("{}", format_block_message(&decision));
-        ExitCode::from(2)
-    }
+    emit_hook_decision(&decision, format, false)
 }
 
 async fn verify_hook_packages(
@@ -798,6 +1068,8 @@ async fn verify_hook_packages(
                 .acquire_owned()
                 .await
                 .expect("hook semaphore closed");
+            let ecosystem = target.ecosystem.clone();
+            let package = target.package.clone();
             let result = engine
                 .verify(VerifyParams {
                     target: target.package,
@@ -806,13 +1078,34 @@ async fn verify_hook_packages(
                     version: None,
                 })
                 .await;
-            (idx, result)
+            (idx, ecosystem, package, result)
         });
     }
     while let Some(joined) = set.join_next().await {
-        let (idx, result) = joined
+        let (idx, ecosystem, package, result) = joined
             .map_err(|e| EngineError::Invalid(format!("hook verification task failed: {e}")))?;
-        slots[idx] = Some(result?);
+        let report = match result {
+            Ok(report) => report,
+            Err(err) => {
+                let redacted_target = match &err {
+                    EngineError::Validation(_) => "[REDACTED]".to_owned(),
+                    _ => scrub_secrets(&package),
+                };
+                VerifyReport {
+                    target: redacted_target,
+                    ecosystem,
+                    resolved_repo: None,
+                    status: VerifyStatus::Fail,
+                    checks: Vec::new(),
+                    risk_flags: vec!["target_invalid".to_owned()],
+                    summary: format!(
+                        "target verification failed: {}",
+                        scrub_secrets(&err.to_string())
+                    ),
+                }
+            }
+        };
+        slots[idx] = Some(report);
     }
     Ok(slots.into_iter().flatten().collect())
 }
@@ -1077,27 +1370,63 @@ fn render_alternatives(r: &AlternativesResult) -> String {
     out
 }
 
-fn claude_code_hook_snippet() -> String {
-    r#"# ~/.claude/settings.json
-{
-  "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "mekiki hook --format claude-code"
-          }
-        ]
-      }
-    ]
-  }
-}"#
-    .to_owned()
-}
-
-fn setup_snippets(client: &str) -> Result<Vec<(&'static str, String)>, String> {
+fn setup_snippets(client: &str, hook: bool) -> Result<Vec<(&'static str, String)>, String> {
+    let normalized = client.trim().to_ascii_lowercase().replace(['_', '-'], "");
+    let selected = match normalized.as_str() {
+        "all" => "all",
+        "claudecode" | "claude" => "claude-code",
+        "codex" => "codex",
+        "cursor" => "cursor",
+        "geminicli" | "gemini" => "gemini-cli",
+        "claudedesktop" | "desktop" if hook => {
+            return Err("claude-desktop does not support --hook".into());
+        }
+        "claudedesktop" | "desktop" => "claude-desktop",
+        _ => {
+            return Err(format!(
+                "unknown client: {client} (expected all, claude-code, codex, cursor, gemini-cli, or claude-desktop)"
+            ));
+        }
+    };
+    if hook {
+        use serde_json::json;
+        let clients = [
+            (
+                "claude-code-hook",
+                "~/.claude/settings.json",
+                "PreToolUse",
+                "Bash",
+            ),
+            ("codex-hook", "~/.codex/hooks.json", "PreToolUse", "^Bash$"),
+            (
+                "cursor-hook",
+                "~/.cursor/hooks.json",
+                "beforeShellExecution",
+                "",
+            ),
+            (
+                "gemini-cli-hook",
+                "~/.gemini/settings.json",
+                "BeforeTool",
+                "run_shell_command",
+            ),
+        ];
+        let mut snippets = Vec::new();
+        for (key, path, event, matcher) in clients {
+            let name = key.trim_end_matches("-hook");
+            if selected != "all" && selected != name {
+                continue;
+            }
+            let command = format!("mekiki hook --format {name}");
+            let config = if name == "cursor" {
+                json!({"version":1,"hooks":{(event):[{"command":command}]}})
+            } else {
+                json!({"hooks":{(event):[{"matcher":matcher,"hooks":[{"type":"command","command":command}]}]}})
+            };
+            snippets.push((key, format!("# {path}\n{config:#}")));
+        }
+        return Ok(snippets);
+    }
     let claude_code = (
         "claude-code",
         r#"claude mcp add mekiki -- mekiki mcp
@@ -1143,18 +1472,11 @@ args = ["mcp"]
         "claude-desktop",
         json_snippet("claude_desktop_config.json (Claude Desktop settings)"),
     );
-    let all = vec![claude_code, codex, cursor, claude_desktop];
-    let normalized = client.trim().to_ascii_lowercase().replace(['_', '-'], "");
-    match normalized.as_str() {
-        "all" => Ok(all),
-        "claudecode" | "claude" => Ok(vec![all[0].clone()]),
-        "codex" => Ok(vec![all[1].clone()]),
-        "cursor" => Ok(vec![all[2].clone()]),
-        "claudedesktop" | "desktop" => Ok(vec![all[3].clone()]),
-        _ => Err(format!(
-            "unknown client: {client} (expected all, claude-code, codex, cursor, or claude-desktop)"
-        )),
-    }
+    let gemini = ("gemini-cli", json_snippet("~/.gemini/settings.json"));
+    Ok([claude_code, codex, cursor, claude_desktop, gemini]
+        .into_iter()
+        .filter(|(name, _)| selected == "all" || selected == *name)
+        .collect())
 }
 
 fn finish<T: Serialize>(

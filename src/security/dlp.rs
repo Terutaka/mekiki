@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 use thiserror::Error;
 
 const QUERY_SECRET_PATTERN: &str = r"(?i)[?&](?:token|api_key|apikey|access_token|secret)=[^&\s]+";
+const URL_USERINFO_PATTERN: &str = r"(?i)\bhttps?://[^/\s@]+@";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DlpError {
@@ -53,6 +54,7 @@ fn patterns() -> &'static [Regex] {
             r"(?i)\bx-api-key\s*:\s*\S{8,}",
             r"(?i)\bBearer\s+[A-Za-z0-9._\-]{16,}",
             QUERY_SECRET_PATTERN,
+            URL_USERINFO_PATTERN,
         ]
         .iter()
         .map(|p| Regex::new(p).unwrap())
@@ -285,6 +287,13 @@ pub fn scrub_secrets(text: &str) -> String {
                 let matched = caps.get(0).unwrap().as_str();
                 let value_start = matched.find('=').unwrap() + 1;
                 format!("{}[REDACTED]", &matched[..value_start])
+            })
+            .into_owned()
+        } else if r.as_str() == URL_USERINFO_PATTERN {
+            r.replace_all(&out, |caps: &regex::Captures<'_>| {
+                let matched = caps.get(0).unwrap().as_str();
+                let scheme_end = matched.find("://").unwrap() + 3;
+                format!("{}[REDACTED]@", &matched[..scheme_end])
             })
             .into_owned()
         } else {

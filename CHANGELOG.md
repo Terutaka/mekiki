@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## 2026.12.8
+
+### Added
+
+- Partial policy TOML overlay and user config auto-discovery: `--policy`, `MEKIKI_POLICY`, and the per-user config file (`~/.config/mekiki/policy.toml` on Linux, `~/Library/Application Support/mekiki/policy.toml` on macOS, `%APPDATA%\mekiki\policy.toml` on Windows) now merge specified keys onto `config/default_policy.toml` instead of requiring a full copy, while rejecting unknown keys, symlinks (on auto-loaded user files), and files over 256 KiB.
+- Expanded `mekiki hook --format` and `mekiki setup`: added `codex`, `cursor` (`beforeShellExecution`), and `gemini-cli` (`BeforeTool`) hook output formats alongside `claude-code` and `text`, added `gemini-cli` MCP setup snippets, and extended `mekiki setup --hook` to respect `--client` (`claude-code`, `codex`, `cursor`, `gemini-cli`, or `all`).
+- Requirements file verification in `mekiki hook`: `-r` / `--requirement` paths in `pip`, `python -m pip`, `uv pip`, and `uv add` commands are inspected on disk (regular files up to 2 MiB, nested `-r` up to depth 4, refusing symlinks), extracting up to 50 PyPI packages and blocking embedded remote URLs or registry overrides.
+- `scripts/render_homebrew_formula.py` renders the Homebrew formula from release checksums, and `docs/HOMEBREW.md` describes how to set up the tap.
+- `scripts/update_typosquat_dicts.py` checks the popular-package dictionaries for empty, padded, or duplicate entries and merges new names from official registry APIs.
+
+### Changed
+
+- The Homebrew formula template declares the macOS Apple Silicon requirement with a plain `depends_on arch: :arm64`.
+- `scrub_secrets` now redacts `http(s)://user:password@` URL userinfo credentials, and `mekiki hook` scrubs block messages before emission.
+
+### Fixed
+
+- Per-target verification errors in `mekiki hook` (such as DLP rejection on one target) now block only that target instead of failing the entire hook open.
+- `mekiki hook` now treats `--find-links` / `-f` and `PIP_FIND_LINKS` as `custom_registry_override` checks alongside `--index-url` and `--extra-index-url`.
+
 ## 2026.12.7
 
 ### Added

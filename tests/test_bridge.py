@@ -1,5 +1,6 @@
 import contextlib
 import http.server
+import io
 import json
 import os
 import pathlib
@@ -191,9 +192,6 @@ class BridgeTests(unittest.TestCase):
                 self.assertEqual(json.loads(out.read_text()), expected)
 
 
-if __name__ == "__main__": unittest.main()
-
-
 class BridgeAuditTests(unittest.TestCase):
     def test_audit_routes_to_cli_despite_daemon_and_forwards_path_options(self):
         with tempfile.TemporaryDirectory() as td:
@@ -231,3 +229,95 @@ class BridgeAuditTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(out.read_text()), ["audit", "--limit", "3", "Cargo.lock"])
+
+
+DICT_SCRIPT = ROOT / "scripts/update_typosquat_dicts.py"
+FORMULA_SCRIPT = ROOT / "scripts/render_homebrew_formula.py"
+sys.path.insert(0, str(DICT_SCRIPT.parent))
+import render_homebrew_formula as formula
+import update_typosquat_dicts as dicts
+
+
+def _run(script, *args):
+    return subprocess.run([sys.executable, str(script), *map(str, args)], text=True, capture_output=True)
+
+
+def _dictionary_source(npm_body='    "react",\n'):
+    arrays = [
+        f"const {name}: &[&str] = &[\n" + (npm_body if eco == "npm" else '    "sample",\n') + "];\n"
+        for eco, name in dicts.ARRAYS.items()
+    ]
+    return "\n".join(arrays)
+
+
+class TyposquatDictionaryTests(unittest.TestCase):
+    def test_check_passes_on_repository_source(self):
+        result = _run(DICT_SCRIPT, "--check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for ecosystem in dicts.ARRAYS:
+            self.assertRegex(result.stdout, rf"(?m)^{ecosystem}: [1-9]\d*$")
+
+    def test_check_rejects_hygiene_errors(self):
+        cases = {
+            '    "react",\n    "React",\n': "duplicate",
+            '    "react ",\n': "whitespace",
+            '    "",\n': "empty entry",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            source = pathlib.Path(td) / "typosquat.rs"
+            for body, message in cases.items():
+                source.write_text(_dictionary_source(body), encoding="utf-8")
+                result = _run(DICT_SCRIPT, "--check", "--source", source)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(message, result.stderr)
+
+    def test_update_merges_without_removing_and_supports_dry_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            source = pathlib.Path(td) / "typosquat.rs"
+            original = _dictionary_source('    "react"\n')
+            source.write_text(original, encoding="utf-8")
+            upstream = ["React", "vue", "vue", 'bad",\n"name']
+            fetchers = {"npm": lambda _limit: ["vue" if n == "React" else n for n in upstream]}
+            with mock.patch.dict(dicts.FETCHERS, fetchers), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(dicts.main(["--update", "--ecosystems", "npm", "--source", str(source), "--dry-run"]), 0)
+                self.assertEqual(source.read_text(encoding="utf-8"), original)
+                self.assertEqual(dicts.main(["--update", "--ecosystems", "npm", "--source", str(source)]), 0)
+            merged = dicts.parse_source(source.read_text(encoding="utf-8"))
+            self.assertEqual(merged["npm"], ["react", "vue"])
+            self.assertEqual(merged["pypi"], ["sample"])
+
+
+class HomebrewFormulaTests(unittest.TestCase):
+    VERSION = "1.2.3"
+
+    def _checksums(self):
+        return "".join(
+            f"{str(index) * 64}  mekiki-v{self.VERSION}-{target}.tar.gz\n"
+            for index, target in enumerate(formula.TARGETS.values(), 1)
+        )
+
+    def test_render_leaves_no_placeholders(self):
+        with tempfile.TemporaryDirectory() as td:
+            sums = pathlib.Path(td) / "SHA256SUMS.txt"
+            sums.write_text(self._checksums(), encoding="utf-8")
+            output = pathlib.Path(td) / "Formula" / "mekiki.rb"
+            result = _run(FORMULA_SCRIPT, "--version", f"v{self.VERSION}", sums, "--output", output)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rendered = output.read_text(encoding="utf-8")
+        self.assertNotRegex(rendered, r"\{\{|\}\}")
+        self.assertIn(f'version "{self.VERSION}"', rendered)
+        for digit in "123":
+            self.assertIn(f'sha256 "{digit * 64}"', rendered)
+
+    def test_render_rejects_missing_or_invalid_checksums(self):
+        complete = self._checksums()
+        with tempfile.TemporaryDirectory() as td:
+            sums = pathlib.Path(td) / "SHA256SUMS.txt"
+            for text in (complete.split("\n", 1)[1], complete.replace("1" * 64, "1" * 63)):
+                sums.write_text(text, encoding="utf-8")
+                result = _run(FORMULA_SCRIPT, "--version", self.VERSION, sums)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+
+
+if __name__ == "__main__": unittest.main()

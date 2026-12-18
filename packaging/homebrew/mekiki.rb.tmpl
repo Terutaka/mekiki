@@ -10,7 +10,7 @@ class Mekiki < Formula
   license "MIT"
 
   on_macos do
-    depends_on arch: :arm64 if Hardware::CPU.intel?
+    depends_on arch: :arm64
     url "https://github.com/sahenjp/mekiki/releases/download/v#{version}/mekiki-v#{version}-aarch64-apple-darwin.tar.gz"
     sha256 "{{SHA256_DARWIN_ARM64}}"
   end

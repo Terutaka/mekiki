@@ -33,8 +33,8 @@ $ mekiki compare tokio-rs/tokio BurntSushi/rust-csv
 
 ## AIエージェントへの接続 (MCP / Agent Skill / フック)
 
-- `mekiki setup --client claude-code` (ほかに `codex` / `cursor` / `all`): MCPサーバー登録用の設定スニペットを表示します。表示された内容をクライアントの設定ファイルに貼り付けてください。
-- `mekiki setup --hook`: インストール自動ブロック (PreToolUseフック) の設定スニペットを表示します。
+- `mekiki setup --client claude-code` (ほかに `codex` / `cursor` / `gemini-cli` / `claude-desktop` / `all`): MCPサーバー登録用の設定スニペットを表示します。表示された内容をクライアントの設定ファイルに貼り付けてください。
+- `mekiki setup --hook` (`--client claude-code` / `codex` / `cursor` / `gemini-cli` / `all`): インストール自動ブロック用フック設定スニペットを表示します (`mekiki hook --format <claude-code|codex|cursor|gemini-cli>`)。
 - `mekiki mcp`: stdio 上のMCPサーバーを直接起動します。
 - Agent Skill: `skills/mekiki` をハーネスのスキルディレクトリに置くと、選定手順のガイドが組み込まれます。
 
@@ -61,11 +61,15 @@ $ mekiki compare tokio-rs/tokio BurntSushi/rust-csv
 
 mekiki のHTTPS通信は、組み込みのWebPKIルートとOSの証明書ストアの両方を信頼し、Unixでは `SSL_CERT_FILE` も尊重します。TLS検知プロキシ配下やエンタープライズ環境では、`--ca-bundle <パス>` (または環境変数 `MEKIKI_CA_BUNDLE`、フラグ指定が優先) に1つ以上のCA証明書を含むPEMファイルを指定してください。バンドルは2 MiBまでで、空のファイルや不正なファイルはエラーで拒否されます。この設定は `mekiki update` を含むすべての外向き接続に適用されます。ローカル設定専用であり、MCPツールの引数としては公開されません。
 
-## フックの信頼済みレジストリ個別許可 (任意)
+## フックの信頼済みレジストリ個別許可とローカルポリシー (任意)
 
-`mekiki hook` は既定で、`--index-url` や `PIP_EXTRA_INDEX_URL` などのレジストリ上書きを `custom_registry_override` としてブロックします。PyTorch の CUDA ホイール (`https://download.pytorch.org/whl/cu124`) や PyG の拡張パッケージ (`https://data.pyg.org/whl/`) のように、公式配布元が既定のレジストリと異なる場合は、ポリシーファイルで配布元と対象パッケージを限定して許可できます。
+`mekiki hook` は既定で、`--index-url` や `--find-links` (`-f`)、`PIP_INDEX_URL` / `PIP_FIND_LINKS` などのレジストリ上書きを `custom_registry_override` としてブロックします。PyTorch の CUDA ホイール (`https://download.pytorch.org/whl/cu124`) や PyG の拡張パッケージ (`https://data.pyg.org/whl/`) のように、公式配布元が既定のレジストリと異なる場合は、ポリシーファイルで配布元と対象パッケージを限定して許可できます。また `pip install -r <file>` や `uv pip install -r <file>` などの `-r` / `--requirement` 指定時は、存在する通常ファイルを検査してパッケージや埋め込みURL・インデックス上書きも検証します。
 
-カスタムポリシーは組み込みの既定ポリシー全体を置き換えます。`config/default_policy.toml` をコピーし、`trusted_registries = []` を必要な `[[hook.trusted_registries]]` エントリに置き換えた完全なTOMLを使ってください。`[dlp]`、`[scoring]`、`[risk]` が欠けたファイルは読み込めません。読み込み先はグローバルオプション `--policy <path>` または環境変数 `MEKIKI_POLICY=<path>` で指定し、`--policy` が優先されます。ユーザーディレクトリの `hook.toml` を自動では読みません。
+カスタムポリシーは **部分TOMLの重ね書き** に対応しています。組み込みの `config/default_policy.toml` 全体を再記述する必要はなく、変更したい項目（たとえば `[[hook.trusted_registries]]` のみ）だけを書けば未指定項目は既定値が維持されます（未知キーはエラーになります）。読み込み優先順位は次のとおりです（カレントディレクトリの設定は自動読み込みしません）。
+
+1. グローバルオプション `--policy <path>`
+2. 環境変数 `MEKIKI_POLICY=<path>`（空文字は無視）
+3. ユーザー設定ディレクトリの `policy.toml`（Linux: `~/.config/mekiki/policy.toml`、macOS: `~/Library/Application Support/mekiki/policy.toml`、Windows: `%APPDATA%\mekiki\policy.toml`。存在する場合のみ自動読み込み、シンボリックリンクと256 KiB超は拒否）
 
 ```sh
 mekiki --policy ./mekiki-policy.toml hook --command 'pip install torch --index-url https://download.pytorch.org/whl/cu124'
@@ -73,7 +77,7 @@ mekiki --policy ./mekiki-policy.toml hook --command 'pip install torch --index-u
 MEKIKI_POLICY=./mekiki-policy.toml mekiki hook --command 'pip install torch --index-url https://download.pytorch.org/whl/cu124'
 ```
 
-ポリシーへ追加するエントリ例:
+`~/.config/mekiki/policy.toml` 等へ追加する最小エントリ例:
 
 ```toml
 [[hook.trusted_registries]]
@@ -101,4 +105,5 @@ packages = ["torch-geometric"]
 - [SECURITY.md](../SECURITY.md) - 脅威モデルと限界
 - [ARCHITECTURE.md](ARCHITECTURE.md) - 内部構造
 - [SCHEMA.md](SCHEMA.md) - JSON出力の契約
+- [HOMEBREW.md](HOMEBREW.md) - Homebrew tap の設定・導入手順
 - [llms.txt](../llms.txt) / [AGENTS.md](../AGENTS.md) - AIエージェント向けの案内
