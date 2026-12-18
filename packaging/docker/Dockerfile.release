@@ -1,0 +1,16 @@
+# Fast multi-arch release image assembled from CI-built Linux binaries.
+FROM gcr.io/distroless/cc-debian12:nonroot
+
+ARG TARGETARCH
+
+LABEL org.opencontainers.image.source="https://github.com/sahenjp/mekiki" \
+      org.opencontainers.image.description="Read-only OSS discovery, comparison, inspection, and anti-slopsquatting verification MCP server and CLI" \
+      org.opencontainers.image.licenses="MIT"
+
+ENV XDG_CACHE_HOME=/tmp/mekiki-cache \
+    XDG_CONFIG_HOME=/tmp/mekiki-config
+
+COPY dist-bin/${TARGETARCH}/mekiki /usr/local/bin/mekiki
+
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/mekiki"]

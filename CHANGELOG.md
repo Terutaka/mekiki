@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- GHCR container distribution (`ghcr.io/sahenjp/mekiki`): added multi-stage `Dockerfile`, `.dockerignore`, `packaging/docker/Dockerfile.release`, and a `container` job in `.github/workflows/release.yml` publishing `linux/amd64` and `linux/arm64` distroless nonroot images with SLSA build provenance.
+
 ## 2026.12.8
 
 ### Added

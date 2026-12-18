@@ -59,8 +59,10 @@ $ mekiki audit Cargo.lock                           # 依存を一括監査
 
 ## 手動でインストール
 
+- `brew install sahenjp/tap/mekiki` (Homebrew)
 - `cargo binstall mekiki` (Build Binary)
 - `cargo install mekiki` (ソースからビルド)
+- `docker run --rm -i ghcr.io/sahenjp/mekiki:latest --version` (GHCR コンテナ)
 - [GitHub Releases](https://github.com/sahenjp/mekiki/releases/latest) (Linux / macOS / Windows)
 
 ## ドキュメント・開発

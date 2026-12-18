@@ -55,8 +55,10 @@ All other commands (verify / discover / inspect / alternatives / doctor and more
 
 ## Manual install
 
+- `brew install sahenjp/tap/mekiki` (Homebrew)
 - `cargo binstall mekiki` (prebuilt binary)
 - `cargo install mekiki` (build from source)
+- `docker run --rm -i ghcr.io/sahenjp/mekiki:latest --version` (GHCR container)
 - [GitHub Releases](https://github.com/sahenjp/mekiki/releases/latest) (Linux / macOS / Windows)
 
 ## Docs & contributing

@@ -144,3 +144,63 @@ jobs:
             git commit -m "mekiki ${GITHUB_REF_NAME#v}"
             git push
           fi
+
+  container:
+    name: Publish GHCR container image
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout mekiki
+        uses: actions/checkout@v7
+      - name: Download Linux release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*-unknown-linux-gnu
+          path: dist
+          merge-multiple: true
+      - name: Extract binaries by target arch
+        id: meta
+        run: |
+          set -euo pipefail
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          mkdir -p dist-bin/amd64 dist-bin/arm64
+          tar -xzf dist/mekiki-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz \
+            --strip-components=1 -C dist-bin/amd64 \
+            "mekiki-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu/mekiki"
+          tar -xzf dist/mekiki-${GITHUB_REF_NAME}-aarch64-unknown-linux-gnu.tar.gz \
+            --strip-components=1 -C dist-bin/arm64 \
+            "mekiki-${GITHUB_REF_NAME}-aarch64-unknown-linux-gnu/mekiki"
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push multi-arch image
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/docker/Dockerfile.release
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/sahenjp/mekiki:${{ github.ref_name }}
+            ghcr.io/sahenjp/mekiki:${{ steps.meta.outputs.version }}
+            ghcr.io/sahenjp/mekiki:latest
+          labels: |
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Attest container provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ghcr.io/sahenjp/mekiki
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
