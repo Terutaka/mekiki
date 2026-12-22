@@ -75,3 +75,5 @@ $ mekiki audit Cargo.lock                           # 依存を一括監査
 原案・アイデア: StudioYebisu
 
 MIT ライセンス。詳細は [LICENSE](LICENSE) を参照。
+
+[フォーク独自の npm バージョン別レビュー](docs/VERSION_REVIEW.md)

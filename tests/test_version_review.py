@@ -1,0 +1,66 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from scripts.version_review import CHECKS, review, eligible, identity
+
+
+class ReviewTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.score = dict(name="openssf_scorecard", status="Warn", detail="scorecard data unavailable")
+        self.report = dict(target="@demo/core", ecosystem="npm", resolved_repo="demo/core",
+                           status="Warn", recommended_action="review_warnings", risk_flags=[],
+                           checks=[self.score] + [dict(name=n, status="Pass") for n in
+                                                 sorted(CHECKS - {"openssf_scorecard"})])
+        stub = patch("scripts.version_review.verify", return_value=("1", self.report))
+        self.verify = stub.start()
+        self.addCleanup(stub.stop)
+
+    def decision(self, action="approve", version="1.2.3"):
+        entry = review(self.root, "@demo/core", version, action, "reviewed", "@demo/core@1.2.3")
+        return entry["decision"]
+
+    def test_version_and_revocation(self):
+        self.assertEqual(self.decision(), "approved")
+        self.assertEqual(self.decision("check", "1.2.4"), "unapproved")
+        self.assertEqual(self.decision("check"), "approved")
+        self.assertEqual(self.decision("revoke"), "revoked")
+        self.assertEqual(self.decision("check"), "unapproved")
+        self.assertEqual(self.report["recommended_action"], "review_warnings")
+
+    def test_advisory_invalidates_even_after_recovery(self):
+        self.decision()
+        self.report["checks"][1]["status"] = "Fail"
+        self.assertEqual(self.decision("check"), "ineligible")
+        self.report["checks"][1]["status"] = "Pass"
+        self.assertEqual(self.decision("check"), "unapproved")
+
+    def test_no_low_score_other_warnings_or_missing_checks(self):
+        self.score["detail"] = "low score"
+        self.assertEqual(self.decision(), "ineligible")
+        self.score["detail"] = "scorecard data unavailable"
+        self.report["checks"][1]["status"] = "Warn"
+        self.assertEqual(self.decision(), "ineligible")
+        self.report["checks"].pop(1)
+        self.assertFalse(eligible(self.report, "@demo/core"))
+
+    def test_exact_confirmation_and_version(self):
+        for version in ("latest", "^1.0.0", "1.*", "01.2.3", "1.2.3-01"):
+            with self.assertRaises(ValueError):
+                identity("demo", version)
+        with self.assertRaises(ValueError):
+            self.decision("approve", "1.2.3-rc.2")
+
+    def test_repository_changed(self):
+        self.decision()
+        self.report["resolved_repo"] = "other/core"
+        self.assertEqual(self.decision("check"), "unapproved")
+
+    def test_offline_does_not_return_cached_decision(self):
+        self.decision()
+        self.verify.side_effect = OSError()
+        with self.assertRaises(OSError):
+            self.decision("check")
