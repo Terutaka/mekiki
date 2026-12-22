@@ -1,4 +1,5 @@
 pub mod http;
+mod review;
 pub mod stdio;
 
 use crate::audit::AuditTarget;
@@ -15,7 +16,7 @@ const PROTOCOL_VERSION: &str = "2024-11-05";
 
 pub async fn handle_jsonrpc_line(engine: &Engine, line: &str) -> Option<Value> {
     match serde_json::from_str::<Value>(line) {
-        Ok(v) => handle_request(engine, v).await,
+        Ok(v) => dispatch(engine, v, true).await,
         Err(e) => Some(json!({
             "jsonrpc": "2.0",
             "id": Value::Null,
@@ -25,6 +26,10 @@ pub async fn handle_jsonrpc_line(engine: &Engine, line: &str) -> Option<Value> {
 }
 
 pub async fn handle_request(engine: &Engine, req: Value) -> Option<Value> {
+    dispatch(engine, req, false).await
+}
+
+async fn dispatch(engine: &Engine, req: Value, stdio: bool) -> Option<Value> {
     let Some(obj) = req.as_object() else {
         return Some(json!({
             "jsonrpc": "2.0",
@@ -48,7 +53,7 @@ pub async fn handle_request(engine: &Engine, req: Value) -> Option<Value> {
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(tools_list()),
-        "tools/call" => Ok(call_tool(engine, obj).await),
+        "tools/call" => Ok(call_tool(engine, obj, stdio).await),
         _ => Err((-32601, format!("method not found: {method}"))),
     };
 
@@ -177,7 +182,11 @@ fn input_schema(properties: Value, required: &[&str]) -> Value {
     })
 }
 
-async fn call_tool(engine: &Engine, req_obj: &serde_json::Map<String, Value>) -> Value {
+async fn call_tool(
+    engine: &Engine,
+    req_obj: &serde_json::Map<String, Value>,
+    stdio: bool,
+) -> Value {
     let params = req_obj.get("params").cloned().unwrap_or_else(|| json!({}));
     let name = params
         .get("name")
@@ -211,7 +220,7 @@ async fn call_tool(engine: &Engine, req_obj: &serde_json::Map<String, Value>) ->
         "oss_discover" => run_discover(engine, arguments).await,
         "oss_compare" => run_compare(engine, arguments).await,
         "oss_inspect" => run_inspect(engine, arguments).await,
-        "oss_verify" => run_verify(engine, arguments).await,
+        "oss_verify" => run_verify(engine, arguments, stdio).await,
         "oss_alternatives" => run_alternatives(engine, arguments).await,
         "oss_audit" => run_audit(engine, arguments).await,
         _ => Err(format!("unknown tool: {name}")),
@@ -334,7 +343,7 @@ async fn run_alternatives(engine: &Engine, arguments: Value) -> Result<Value, St
     serde_json::to_value(&result).map_err(|e| e.to_string())
 }
 
-async fn run_verify(engine: &Engine, arguments: Value) -> Result<Value, String> {
+async fn run_verify(engine: &Engine, arguments: Value, stdio: bool) -> Result<Value, String> {
     let obj = arguments.as_object().cloned().unwrap_or_default();
     let get = |key: &str| obj.get(key).and_then(Value::as_str).map(str::to_owned);
     let target = get("target")
@@ -354,7 +363,18 @@ async fn run_verify(engine: &Engine, arguments: Value) -> Result<Value, String> 
         .verify(params)
         .await
         .map_err(|e| engine_error_text(&e))?;
-    serde_json::to_value(&result).map_err(|e| e.to_string())
+    let mut response = serde_json::to_value(&result).map_err(|e| e.to_string())?;
+    if stdio
+        && result.ecosystem == "npm"
+        && let Some(version) = obj.get("version").and_then(Value::as_str)
+    {
+        response["human_review"] = json!({
+            "version": version,
+            "decision": review::status(&result, version),
+            "scope": "advisory_only"
+        });
+    }
+    Ok(response)
 }
 
 async fn run_audit(engine: &Engine, arguments: Value) -> Result<Value, String> {

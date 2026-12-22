@@ -77,3 +77,5 @@ $ mekiki audit Cargo.lock                           # 依存を一括監査
 MIT ライセンス。詳細は [LICENSE](LICENSE) を参照。
 
 [フォーク独自の npm バージョン別レビュー](docs/VERSION_REVIEW.md)
+
+標準入出力の oss_verify で npm のバージョンを指定すると、利用者の承認状況も表示します。元の検査判定と導入条件は維持されます。

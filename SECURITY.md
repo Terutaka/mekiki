@@ -54,3 +54,10 @@ On macOS, an unsigned binary may be blocked by Gatekeeper. Use a trusted Homebre
 Report vulnerabilities privately through GitHub Private Vulnerability Reporting at https://github.com/sahenjp/mekiki/security/advisories/new. Include reproduction steps and the affected version. Do not include credentials or private data in a report.
 
 Expect an acknowledgment within a few days. Once a fix is released, credit is given to reporters who want it.
+
+## Local review metadata
+
+The stdio fork checks version-specific local reviews only for disclosure to
+the local caller. These records are user-writable and never grant permission
+to install. The HTTP API has no access to reviews. No MCP request can create
+a review, choose a log path, or alter the installation gate.

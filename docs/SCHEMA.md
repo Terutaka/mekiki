@@ -397,3 +397,9 @@ The JSON contract follows semantic versioning, independent of the crate version:
 - **Breaking (major bump)**: removing or renaming fields, changing field types, changing field semantics, reordering semantics that consumers rely on, removing enum values, or removing a tool document.
 - The `Pass` / `Warn` / `Fail` status enum, the `structuredContent` MCP envelope, and the field tables above are part of the contract and stable within a major version.
 - The SARIF output follows the SARIF 2.1.0 specification; the mapping table above is covered by the same policy.
+
+## Local fork extension
+
+For npm oss_verify requests with a version, stdio adds human_review containing
+version, decision (approved, unapproved or ineligible), and scope (advisory_only).
+The upstream status and recommended_action remain authoritative and unchanged.

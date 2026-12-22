@@ -25,3 +25,17 @@ version, reason and check results. Treat these as private local notes. This
 is a single-user workflow with no signature, multi-user authorization or
 background monitoring. Serialize operations for a given package. Local users
 with file access can edit the log. Do not use it as proof of identity.
+
+## Stdio integration
+
+The Rust server reads the last complete local record for an exact npm version
+after a fresh oss_verify. It checks the tool version, package, repository and
+both check sets. Actor, reason and timestamps stay local. HTTP tools do not
+read this file. Record creation and revocation remain local CLI actions.
+A read-only query never edits the log. Use the CLI check command to persist
+invalidation. Human review is not an installation recommendation.
+
+For a Windows GNU development build, install the stable Rust GNU toolchain,
+extract LLVM-MinGW 20261215 UCRT x86_64 under the local application data
+MekikiBuild directory, and fetch locked Cargo dependencies first. Run
+scripts/build-review.ps1 in a child process. It does not change Rust defaults.

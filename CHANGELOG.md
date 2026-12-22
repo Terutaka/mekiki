@@ -1,5 +1,11 @@
 # Changelog
 
+## Fork changes (unreleased)
+
+- Show the independent human review decision for versioned npm verification over stdio.
+- Add a Windows GNU build script and tests for approval scope, revocation and invalid records.
+
+
 ## [Unreleased]
 
 ## 2026.12.8

@@ -73,3 +73,5 @@ Original concept and idea by StudioYebisu.
 MIT. See [LICENSE](LICENSE) for details.
 
 [Fork-specific npm version review](docs/VERSION_REVIEW.md)
+
+The fork reports local human reviews for versioned npm checks over stdio. Verification status and installation requirements are unchanged.
