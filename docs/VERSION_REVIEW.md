@@ -39,3 +39,27 @@ For a Windows GNU development build, install the stable Rust GNU toolchain,
 extract LLVM-MinGW 20261215 UCRT x86_64 under the local application data
 MekikiBuild directory, and fetch locked Cargo dependencies first. Run
 scripts/build-review.ps1 in a child process. It does not change Rust defaults.
+
+## Windows administrator records
+
+The user review and administrator review have separate stores and decisions.
+On a Windows host with the default protected Program Files ACL, an administrator
+can review a request from a non-elevated CLI check. Inspect the package, version,
+repository and checks independently. A request is user-controlled input.
+Use a trusted copy of the script. Keep reasons free of confidential data.
+Run the first two commands as the requesting user, then the last command
+from an elevated PowerShell 7.2+ terminal with the absolute request path.
+
+```powershell
+python scripts/version_review.py check example 1.2.3 | Set-Content -Encoding utf8NoBOM request.json
+./scripts/admin-review.ps1 approve example 1.2.3 'Missing score only' -Repository org/example -Request (Resolve-Path request.json).Path -WhatIf
+./scripts/admin-review.ps1 approve example 1.2.3 'Missing score only' -Repository org/example -Request 'C:\review\request.json'
+```
+
+Revoke offline with `./scripts/admin-review.ps1 revoke example 1.2.3 'Withdrawn'`.
+The administrator log under C:\Program Files\MekikiReviews is readable by local
+users. Only use this on systems where ordinary users cannot write that directory.
+The MCP server compares the newest record against each fresh verification.
+An additional warning immediately disqualifies the request for that check.
+A later clean recheck can match again until explicitly revoked. No install is
+performed and neither review overrides the production gate.

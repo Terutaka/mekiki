@@ -403,3 +403,5 @@ The JSON contract follows semantic versioning, independent of the crate version:
 For npm oss_verify requests with a version, stdio adds human_review containing
 version, decision (approved, unapproved or ineligible), and scope (advisory_only).
 The upstream status and recommended_action remain authoritative and unchanged.
+
+The separate human_review.administrator field reports approved, unapproved, ineligible or unsupported. User records cannot populate this field.

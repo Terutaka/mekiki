@@ -89,7 +89,7 @@ fn last_entry(path: &Path) -> Option<Entry> {
     serde_json::from_slice(&tail[start..]).ok()
 }
 
-pub(super) fn status(current: &VerifyReport, version: &str) -> &'static str {
+fn decision(root: &Path, current: &VerifyReport, version: &str) -> &'static str {
     static VERSION: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z-]+\.)*[0-9A-Za-z-]+)?$"
@@ -100,17 +100,31 @@ pub(super) fn status(current: &VerifyReport, version: &str) -> &'static str {
     }
     let name = format!("{}@{}", current.target, version);
     let key = hex::encode(Sha256::digest(name.as_bytes()));
-    let entry = dirs::home_dir().and_then(|dir| {
-        last_entry(
-            &dir.join(".mekiki/human-reviews")
-                .join(format!("{key}.jsonl")),
-        )
-    });
+    let entry = last_entry(&root.join(format!("{key}.jsonl")));
     if entry.is_some_and(|e| matches(&e, &name, current)) {
         "approved"
     } else {
         "unapproved"
     }
+}
+
+pub(super) fn status(current: &VerifyReport, version: &str) -> &'static str {
+    dirs::home_dir().map_or("unavailable", |dir| {
+        decision(&dir.join(".mekiki/human-reviews"), current, version)
+    })
+}
+
+// The machine store is deliberately independent of HOME, PATH and MCP arguments.
+// Windows administrators write these records. Stdio only reads them.
+pub(super) fn admin_status(current: &VerifyReport, version: &str) -> &'static str {
+    if !cfg!(windows) {
+        return "unsupported";
+    }
+    decision(
+        Path::new(r"C:\Program Files\MekikiReviews"),
+        current,
+        version,
+    )
 }
 
 #[cfg(test)]
@@ -151,13 +165,20 @@ mod tests {
         };
         assert!(matches(&entry, name, &report));
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("log");
+        let path = dir.path().join(format!(
+            "{}.jsonl",
+            hex::encode(Sha256::digest(name.as_bytes()))
+        ));
         let record = serde_json::json!({
             "name":name, "decision":"approved", "report":report,
             "tool":entry.tool, "actor":"tester", "time":"now", "reason":"missing"
         });
         std::fs::write(&path, format!("{record}\r\n")).unwrap();
         assert!(matches(&last_entry(&path).unwrap(), name, &report));
+        assert_eq!(decision(dir.path(), &report, "1.0.0"), "approved");
+        assert_eq!(decision(dir.path(), &report, "1.0.1"), "unapproved");
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(decision(other.path(), &report, "1.0.0"), "unapproved");
         for suffix in ["{", "{}\n", "\n"] {
             std::fs::write(&path, format!("{record}\n{suffix}")).unwrap();
             assert!(last_entry(&path).is_none());
