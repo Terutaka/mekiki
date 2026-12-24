@@ -368,12 +368,14 @@ async fn run_verify(engine: &Engine, arguments: Value, stdio: bool) -> Result<Va
         && result.ecosystem == "npm"
         && let Some(version) = obj.get("version").and_then(Value::as_str)
     {
+        let user = review::status(&result, version);
+        let admin = review::admin_status(&result, version);
         response["human_review"] = json!({
             "version": version,
-            "decision": review::status(&result, version),
+            "decision": user,
             "scope": "exact_npm_archive",
-            "authorized": review::authorized(&result,version),
-            "administrator": review::admin_status(&result,version)
+            "authorized": review::effective(admin,user),
+            "administrator": admin
         });
     }
     Ok(response)

@@ -476,18 +476,7 @@ pub async fn run() -> ExitCode {
                 Err(e) => return hook_input_error(&e, fail_closed, &format),
             };
             let mut plan = extract_install_plan_with_policy(&command, &engine.cfg.policy.hook);
-            let archive = reviewed_archive(&command);
-            if let Some((package, _, _)) = &archive
-                && plan.targets.is_empty()
-                && plan.policy_blocks.len() == 1
-                && plan.policy_blocks[0].risk_flags == ["unverified_npm_archive"]
-            {
-                plan.policy_blocks.clear();
-                plan.targets.push(HookPackage {
-                    ecosystem: "npm".into(),
-                    package: package.clone(),
-                });
-            }
+            let archives = archive_targets(&command, &mut plan);
             let mut seen: std::collections::BTreeSet<_> = plan
                 .targets
                 .iter()
@@ -522,8 +511,8 @@ pub async fn run() -> ExitCode {
             if plan.targets.is_empty() && plan.policy_blocks.is_empty() {
                 return hook_allow(&format);
             }
-            let versions = if let Some((_, version, _)) = &archive {
-                vec![Some(version.clone())]
+            let versions = if !archives.is_empty() {
+                archives.iter().map(|(_, v, _)| Some(v.clone())).collect()
             } else {
                 pinned_versions(&command, &plan.targets)
             };
@@ -552,9 +541,13 @@ pub async fn run() -> ExitCode {
                     .is_some_and(|v| crate::mcp::review::authorized(&report, v));
                 let report_is_npm = report.ecosystem == "npm";
                 let require_pass = strict || report_is_npm;
-                if let Some((_, _, file)) = &archive
-                    && (!reviewed || !archive_matches(file, report.npm_sha512.as_deref()))
-                {
+                let archive = archives.get(index);
+                let allow_exception = verified_exception(
+                    reviewed,
+                    archive.map(|item| item.2.as_path()),
+                    report.npm_sha512.as_deref(),
+                );
+                if archive.is_some() && !allow_exception {
                     decision.blocked.push(BlockedPackage {
                         ecosystem: "npm".into(),
                         package: report.target.clone(),
@@ -563,11 +556,18 @@ pub async fn run() -> ExitCode {
                         summary: "Archive approval or SHA-512 mismatch".into(),
                     });
                 }
-                let part = evaluate_hook_reports(
+                let mut part = evaluate_hook_reports(
                     vec![report],
-                    require_pass && !reviewed,
+                    require_pass && !allow_exception,
                     fail_closed || report_is_npm,
                 );
+                if reviewed && archive.is_none() {
+                    for block in &mut part.blocked {
+                        block.summary =
+                            "Use version_review.py download, then install the verified local .tgz"
+                                .into();
+                    }
+                }
                 decision.blocked.extend(part.blocked);
                 decision.warnings.extend(part.warnings);
                 decision.checked.extend(part.checked);
@@ -1108,6 +1108,49 @@ fn hook_input_error(message: &str, fail_closed: bool, format: &str) -> ExitCode 
     emit_hook_decision(&decision, format, false)
 }
 
+// Only an entire literal archive command may replace archive policy blocks.
+// Preserve every other block, including registry and environment overrides.
+fn archive_targets(
+    command: &str,
+    plan: &mut crate::hook::HookPlan,
+) -> Vec<(String, String, PathBuf)> {
+    if !plan.targets.is_empty()
+        || plan.policy_blocks.is_empty()
+        || plan
+            .policy_blocks
+            .iter()
+            .any(|b| b.risk_flags != ["unverified_npm_archive"])
+    {
+        return vec![];
+    }
+    let tokens: Vec<_> = command.trim().split(' ').collect();
+    let ["npm", "i" | "install" | "add", rest @ ..] = tokens.as_slice() else {
+        return vec![];
+    };
+    let specs = rest.strip_prefix(&["--ignore-scripts"]).unwrap_or(rest);
+    if specs.len() != plan.policy_blocks.len() {
+        return vec![];
+    }
+    let mut archives = Vec::new();
+    let mut names = std::collections::BTreeSet::new();
+    for spec in specs {
+        let Some(item) = reviewed_archive(&format!("npm i {spec}")) else {
+            return vec![];
+        };
+        if !names.insert(item.0.clone()) {
+            return vec![];
+        }
+        archives.push(item);
+    }
+    plan.targets
+        .extend(archives.iter().map(|(name, _, _)| HookPackage {
+            ecosystem: "npm".into(),
+            package: name.clone(),
+        }));
+    plan.policy_blocks.clear();
+    archives
+}
+
 // Accept only the filename emitted by the downloader, in the current directory.
 fn reviewed_archive(command: &str) -> Option<(String, String, PathBuf)> {
     static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -1123,6 +1166,14 @@ fn reviewed_archive(command: &str) -> Option<(String, String, PathBuf)> {
     ))
 }
 
+fn verified_exception(
+    reviewed: bool,
+    file: Option<&std::path::Path>,
+    expected: Option<&str>,
+) -> bool {
+    reviewed && file.is_some_and(|path| archive_matches(path, expected))
+}
+
 fn archive_matches(path: &std::path::Path, expected: Option<&str>) -> bool {
     use sha2::{Digest, Sha512};
     let Ok(meta) = path.symlink_metadata() else {
@@ -1131,7 +1182,14 @@ fn archive_matches(path: &std::path::Path, expected: Option<&str>) -> bool {
     if !meta.is_file() || meta.len() > 512 * 1024 * 1024 {
         return false;
     }
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1); // Deny writes and deletion while hashing.
+    }
+    let Ok(mut file) = options.open(path) else {
         return false;
     };
     let mut hash = Sha512::new();
@@ -1171,6 +1229,46 @@ fn pinned_versions(command: &str, targets: &[HookPackage]) -> Vec<Option<String>
 }
 
 #[test]
+fn reviewed_registry_spec_cannot_substitute_for_checked_bytes() {
+    use sha2::{Digest, Sha512};
+    let file = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    std::fs::write(&file, b"reviewed").unwrap();
+    let hash = hex::encode(Sha512::digest(b"reviewed"));
+    let cmd = "npm install example@1.2.3";
+    let mut plan = crate::hook::extract_install_plan(cmd);
+    let direct = archive_targets(cmd, &mut plan);
+    assert!(!verified_exception(
+        true,
+        direct.first().map(|item| item.2.as_path()),
+        Some(&hash)
+    ));
+    assert!(!verified_exception(false, Some(&file), Some(&hash)));
+    assert!(verified_exception(true, Some(&file), Some(&hash)));
+    std::fs::write(&file, b"changed").unwrap();
+    assert!(!verified_exception(true, Some(&file), Some(&hash)));
+}
+
+#[test]
+fn archive_only_policy() {
+    let cmd = "npm install --ignore-scripts ./mekiki+demo+1.2.3.tgz ./mekiki+@demo+core+2.0.0.tgz";
+    let mut plan = crate::hook::extract_install_plan(cmd);
+    assert_eq!(archive_targets(cmd, &mut plan).len(), 2);
+    assert_eq!(plan.targets[1].package, "@demo/core");
+    assert!(plan.policy_blocks.is_empty());
+    for command in [
+        "npm i ./other.tgz",
+        "npm install ./mekiki+demo+1.2.3.tgz demo",
+        "npm i ./mekiki+demo+1.2.3.tgz ./mekiki+demo+2.0.0.tgz",
+        "npm i ./mekiki+demo+1.2.3.tgz --registry https://example.org",
+        "npm i ./mekiki+demo+1.2.3.tgz && echo done",
+    ] {
+        let mut plan = crate::hook::extract_install_plan(command);
+        assert!(archive_targets(command, &mut plan).is_empty(), "{command}");
+        assert!(!plan.policy_blocks.is_empty(), "{command}");
+    }
+}
+
+#[test]
 fn archive_and_group_scope() {
     let (name, version, _) = reviewed_archive("npm i ./mekiki+@demo+core+1.2.3.tgz").unwrap();
     assert_eq!((name, version), ("@demo/core".into(), "1.2.3".into()));
@@ -1182,12 +1280,12 @@ fn archive_and_group_scope() {
         archive_plan.policy_blocks[0].risk_flags,
         ["unverified_npm_archive"]
     );
-    let file = tempfile::NamedTempFile::new().unwrap();
+    let file = tempfile::NamedTempFile::new().unwrap().into_temp_path();
     use sha2::{Digest, Sha512};
     let digest = hex::encode(Sha512::digest(b""));
-    assert!(archive_matches(file.path(), Some(&digest)));
-    std::fs::write(file.path(), b"edited").unwrap();
-    assert!(!archive_matches(file.path(), Some(&digest)));
+    assert!(archive_matches(&file, Some(&digest)));
+    std::fs::write(&file, b"edited").unwrap();
+    assert!(!archive_matches(&file, Some(&digest)));
     let cmd = "npm i demo@1.2.3 other@2.3.4";
     let plan = crate::hook::extract_install_plan(cmd);
     assert_eq!(

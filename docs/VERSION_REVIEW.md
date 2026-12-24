@@ -7,7 +7,7 @@ the mekiki binary built from this branch on PATH. Run from the root of the fork.
 python scripts/version_review.py approve example 1.2.3 --confirm example@1.2.3 --reason "Reviewed the missing Scorecard result"
 python scripts/version_review.py check example 1.2.3
 python scripts/version_review.py download example 1.2.3
-python scripts/version_review.py revoke example 1.2.3
+python scripts/version_review.py guard example 1.2.3
 ```
 
 Approve and check call oss_verify with the exact npm version. Only the specific
@@ -28,25 +28,53 @@ warnings require review. Normal Pass results are still allowed. The exception
 requires an exact version, the same registry SHA-512, repository and tool,
 and only missing Scorecard data. Old reviews without a digest must be renewed.
 
-For direct registry commands, use literal positional specs such as
-`npm install example@1.2.3 other@2.0.0` (also i or add). Each package is
-checked separately. Use distinct names. Ranges, flags and compound commands
-are outside the supported approval syntax. A registry hook checks metadata,
-not the bytes npm later obtains. Use a trusted npm configuration.
+## Using an approval on Windows
 
-For byte verification, use the downloaded file in the current directory,
-for example `npm install ./mekiki+example+1.2.3.tgz`. For @demo/core the
-name is `mekiki+@demo+core+1.2.3.tgz`. Keep this name and install one archive
-at a time. The downloader compares SHA-512 before publication and the hook
-compares it again before allowing this command. The archive limit is 512 MiB.
-The hook cannot prevent changes after the check or control commands run
-outside the configured client. Use a trusted directory and account.
+Use the current build for both stdio and the hook. The exception is available
+only for reviewed local archives. A direct registry install with warnings
+remains blocked because the hook cannot inspect a future registry response.
+Normal Pass results are unaffected.
 
-Logs under ~/.mekiki/human-reviews contain account name, UTC time, package,
-version, reason and check results. Treat these as private local notes. This
-is a single-user workflow with no signature, multi-user authorization or
-background monitoring. Serialize operations for a given package. Local users
-with file access can edit the log. Do not use it as proof of identity.
+1. Run approve and download above from a trusted working directory. Use
+   absolute paths to the script if working outside the fork. Download returns
+   install_command and guard_command. The latter assumes the fork root.
+2. Run guard to open the archive with Windows read sharing only. It verifies
+   the current approval and SHA-512 while holding the handle.
+3. Keep guard open. Run the displayed command from the same directory in a
+   second terminal with the hook enabled. For example, run
+   `npm install --ignore-scripts ./mekiki+example+1.2.3.tgz`. Press Enter in
+   the first terminal after npm exits. Mekiki never starts an install.
+4. To withdraw a personal approval, run
+   `python scripts/version_review.py revoke example 1.2.3`. This works offline.
+
+Use the original file name. For @demo/core it is
+`mekiki+@demo+core+1.2.3.tgz`. Multiple different packages may be supplied
+as separate local archives in one literal npm install, i or add command.
+Start a guard for each file. Registry specs, duplicate package names, extra
+flags other than a leading --ignore-scripts and compound shell commands
+cannot use a group approval. The archive limit is 512 MiB per file.
+Without guard the hook checks bytes only at the time of the hook call.
+
+## Trust and migration
+
+Personal approvals require Windows Credential Manager. Reapprove previous
+personal records once. The CLI stores a SHA-256 fingerprint of the latest
+approved JSON line under Mekiki/npm/v1/ followed by the hash of package@version.
+Offline revocation removes the fingerprint before recording revocation.
+A missing or mismatched fingerprint denies the exception. There is no
+file-only fallback on other platforms. Logs under ~/.mekiki/human-reviews
+contain actor, UTC time, package, version, reason and results. Keep them
+private. Serialize operations for the same version.
+
+The fingerprint detects edits to the log alone. A process running as the
+same Windows user may change both stores. For managed machines, an administrator
+can create an empty file named admin-only under C:\Program Files\MekikiReviews
+with protected ACLs. This disables personal exceptions until the administrator
+removes the marker. The feature is optional and disabled by default.
+An administrator can still approve an eligible request with the procedure below.
+Use a trusted current directory and npm configuration. The hook does not
+control other clients, filesystem changes to parent directories or transitive
+dependencies fetched separately by npm.
 
 ## Stdio integration
 

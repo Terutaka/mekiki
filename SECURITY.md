@@ -55,9 +55,21 @@ Report vulnerabilities privately through GitHub Private Vulnerability Reporting 
 
 Expect an acknowledgment within a few days. Once a fix is released, credit is given to reporters who want it.
 
-## Local review metadata
+## Local npm review exceptions
 
-The stdio fork checks version-specific local reviews only for disclosure to
-the local caller. These records are user-writable and never grant permission
-to install. The HTTP API has no access to reviews. No MCP request can create
-a review, choose a log path, or alter the installation gate.
+The Windows CLI records a fingerprint of each current personal approval in
+Credential Manager. The hook and stdio validate the latest line against it.
+The HTTP API cannot read approvals. No MCP request can create a review.
+Administrator records take priority and depend on protected Program Files
+ACLs. Use the admin-only marker documented in docs/VERSION_REVIEW.md if
+same-account edits are in scope. Credential Manager alone does not establish
+independent human consent against a process running under that account.
+
+Only missing Scorecard data qualifies. Direct registry warnings never receive
+an exception. A local archive requires an effective approval, current exact
+metadata, matching SHA-512 and no additional warnings. Windows guard can hold
+a read handle denying conflicting writes and deletes through installation.
+The hook on its own releases the handle before npm runs. The hook must run in
+the same trusted directory as npm. Secure the hook configuration, binaries,
+working directory and npm environment independently. Commands outside the
+hook, package dependencies and later lifecycle actions are outside this check.

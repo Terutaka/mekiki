@@ -78,4 +78,4 @@ MIT ライセンス。詳細は [LICENSE](LICENSE) を参照。
 
 [フォーク独自の npm バージョン別レビュー](docs/VERSION_REVIEW.md)
 
-npm の警告は標準で停止します。Scorecard 情報の欠落だけなら、本人または管理者の承認で例外を認めます。旧承認は再取得してください。保存したファイルは npm install ./mekiki+example+1.2.3.tgz で再照合できます。
+Windows で Scorecard 情報の欠落を承認した場合は、download で保存した .tgz を使ってください。guard でファイルを保護し、別のターミナルで表示されたコマンドを実行します。旧本人承認は再承認が必要です。

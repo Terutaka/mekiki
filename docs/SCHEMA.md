@@ -404,6 +404,8 @@ Explicit versioned npm reports can include npm_sha512 (128 lowercase hex
 characters). Stdio oss_verify adds human_review with version, scope
 (exact_npm_archive), decision, administrator and authorized (boolean).
 Decision values include approved, unapproved, stale, revoked_or_invalid,
-ineligible and unavailable. The administrator field can also be unsupported.
+ineligible, untrusted and unavailable. The administrator field can also be
+unsupported or administrator_required. An authorized result only covers
+the local archive. It never relaxes direct registry verification.
 The effective exception requires authorized=true. The original status and
-recommended_action remain independent. CLI download success includes archive.
+recommended_action remain independent. CLI download success includes archive, install_command and guard_command. A completed guard returns lock_released.

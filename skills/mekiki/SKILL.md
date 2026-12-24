@@ -72,4 +72,8 @@ The bridge supports `alternatives`, `compare --html`, and `audit` in the CLI fal
 - **Verified Security / Supply-Chain Summary**: package identity, license, OSV, Scorecard, hooks, and archive status.
 - **Unverified Caveats**: checks not run, such as a local runtime benchmark.
 
+For this fork, a local npm exception applies only to a matching reviewed
+archive. Never use it to allow a direct registry warning. Keep the original
+verification result visible. See [Windows review steps](../../docs/VERSION_REVIEW.md).
+
 See [rubric.md](references/rubric.md) for scoring and [queries.md](references/queries.md) for clean-room query expansion.

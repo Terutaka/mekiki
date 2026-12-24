@@ -71,7 +71,7 @@ fn matches(entry: &Entry, name: &str, current: &VerifyReport) -> bool {
 }
 
 // A partial, oversized or malformed final record must never revive an earlier approval.
-fn last_entry(path: &Path) -> Option<Entry> {
+fn last_entry(path: &Path) -> Option<(Entry, [u8; 32])> {
     const LIMIT: u64 = 65536;
     let meta = path.symlink_metadata().ok()?;
     if !meta.is_file() {
@@ -91,10 +91,47 @@ fn last_entry(path: &Path) -> Option<Entry> {
         None if offset == 0 => 0,
         _ => return None,
     };
-    serde_json::from_slice(&tail[start..]).ok()
+    let line = &tail[start..];
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    Some((
+        serde_json::from_slice(line).ok()?,
+        Sha256::digest(line).into(),
+    ))
 }
 
-fn decision(root: &Path, current: &VerifyReport, version: &str) -> &'static str {
+// The audit file is editable. Only the current line committed separately by
+// the OS account can authorize a personal exception.
+#[cfg(windows)]
+fn receipt_matches(key: &str, digest: &[u8; 32]) -> bool {
+    use windows_sys::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CredFree, CredReadW};
+    let target: Vec<u16> = format!("Mekiki/npm/v1/{key}\0").encode_utf16().collect();
+    let mut ptr = std::ptr::null_mut();
+    // SAFETY: target is NUL terminated. CredReadW returns one owned allocation
+    // on success. Read the checked fixed-size blob before releasing it once.
+    unsafe {
+        if CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr) == 0 || ptr.is_null() {
+            return false;
+        }
+        let c = &*ptr;
+        let matched = c.CredentialBlobSize == 32
+            && !c.CredentialBlob.is_null()
+            && std::slice::from_raw_parts(c.CredentialBlob, 32) == digest;
+        CredFree(ptr.cast());
+        matched
+    }
+}
+
+#[cfg(not(windows))]
+fn receipt_matches(_key: &str, _digest: &[u8; 32]) -> bool {
+    false
+}
+
+fn decision(
+    root: &Path,
+    current: &VerifyReport,
+    version: &str,
+    trusted: impl FnOnce(&str, &[u8; 32]) -> bool,
+) -> &'static str {
     static VERSION: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z-]+\.)*[0-9A-Za-z-]+)?$"
@@ -109,11 +146,13 @@ fn decision(root: &Path, current: &VerifyReport, version: &str) -> &'static str 
     if matches!(path.try_exists(), Ok(false)) {
         return "unapproved";
     }
-    let entry = last_entry(&path);
-    if entry.is_none() {
+    let Some((entry, digest)) = last_entry(&path) else {
         return "revoked_or_invalid";
+    };
+    if !trusted(&key, &digest) {
+        return "untrusted";
     }
-    if entry.is_some_and(|e| matches(&e, &name, current)) {
+    if matches(&entry, &name, current) {
         "approved"
     } else {
         "stale"
@@ -124,7 +163,7 @@ pub(crate) fn authorized(current: &VerifyReport, version: &str) -> bool {
     effective(admin_status(current, version), status(current, version))
 }
 
-fn effective(admin: &str, user: &str) -> bool {
+pub(super) fn effective(admin: &str, user: &str) -> bool {
     match admin {
         "approved" => true,
         "unsupported" | "unapproved" => user == "approved",
@@ -134,7 +173,12 @@ fn effective(admin: &str, user: &str) -> bool {
 
 pub(crate) fn status(current: &VerifyReport, version: &str) -> &'static str {
     dirs::home_dir().map_or("unavailable", |dir| {
-        decision(&dir.join(".mekiki/human-reviews"), current, version)
+        decision(
+            &dir.join(".mekiki/human-reviews"),
+            current,
+            version,
+            receipt_matches,
+        )
     })
 }
 
@@ -144,17 +188,38 @@ pub(super) fn admin_status(current: &VerifyReport, version: &str) -> &'static st
     if !cfg!(windows) {
         return "unsupported";
     }
-    decision(
-        Path::new(r"C:\Program Files\MekikiReviews"),
-        current,
-        version,
-    )
+    let root = Path::new(r"C:\Program Files\MekikiReviews");
+    let state = decision(root, current, version, |_, _| true);
+    if state == "unapproved" && !matches!(root.join("admin-only").try_exists(), Ok(false)) {
+        return "administrator_required";
+    }
+    state
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::verify::VerifyCheck;
+    // Explicit integration test only. Use a unique test namespace, never an
+    // actual review key, and remove the synthetic fingerprint before asserting.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a Windows user session and MEKIKI_TEST_PYTHON"]
+    fn windows_receipt_roundtrip() {
+        let python = std::env::var_os("MEKIKI_TEST_PYTHON").unwrap();
+        let key = format!("test-{:032x}", rand::random::<u128>());
+        let change = |mode: &str| {
+            std::process::Command::new(&python)
+            .args(["-c","from scripts.version_review import commit_receipt; import sys; commit_receipt(sys.argv[1], bytes(range(32)) if sys.argv[2]=='set' else None)",&key,mode])
+            .status().unwrap().success()
+        };
+        assert!(change("set"));
+        let matches = receipt_matches(&key, &std::array::from_fn(|n| n as u8));
+        let altered = receipt_matches(&key, &[7; 32]);
+        assert!(change("clear"));
+        assert!(matches && !altered);
+        assert!(!receipt_matches(&key, &std::array::from_fn(|n| n as u8)));
+    }
     #[test]
     fn administrator_precedence() {
         assert!(effective("approved", "unapproved"));
@@ -162,6 +227,8 @@ mod tests {
         assert!(effective("unapproved", "approved"));
         assert!(!effective("revoked_or_invalid", "approved"));
         assert!(!effective("stale", "approved"));
+        assert!(!effective("administrator_required", "approved"));
+        assert!(!effective("unapproved", "untrusted"));
         assert!(!effective("unapproved", "unapproved"));
     }
     #[test]
@@ -211,11 +278,27 @@ mod tests {
             "tool":entry.tool, "actor":"tester", "time":"now", "reason":"missing"
         });
         std::fs::write(&path, format!("{record}\r\n")).unwrap();
-        assert!(matches(&last_entry(&path).unwrap(), name, &report));
-        assert_eq!(decision(dir.path(), &report, "1.0.0"), "approved");
-        assert_eq!(decision(dir.path(), &report, "1.0.1"), "unapproved");
+        assert!(matches(&last_entry(&path).unwrap().0, name, &report));
+        let approved: [u8; 32] = Sha256::digest(record.to_string().as_bytes()).into();
+        let checked = || decision(dir.path(), &report, "1.0.0", |_, hash| hash == &approved);
+        assert_eq!(checked(), "approved");
+        assert_eq!(
+            decision(dir.path(), &report, "1.0.0", |_, _| false),
+            "untrusted"
+        );
+        let mut altered = record.clone();
+        altered["actor"] = serde_json::json!("edited");
+        std::fs::write(&path, format!("{altered}\n")).unwrap();
+        assert_eq!(checked(), "untrusted");
+        assert_eq!(
+            decision(dir.path(), &report, "1.0.1", |_, _| true),
+            "unapproved"
+        );
         let other = tempfile::tempdir().unwrap();
-        assert_eq!(decision(other.path(), &report, "1.0.0"), "unapproved");
+        assert_eq!(
+            decision(other.path(), &report, "1.0.0", |_, _| true),
+            "unapproved"
+        );
         for suffix in ["{", "{}\n", "\n"] {
             std::fs::write(&path, format!("{record}\n{suffix}")).unwrap();
             assert!(last_entry(&path).is_none());

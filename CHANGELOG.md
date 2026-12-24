@@ -2,6 +2,9 @@
 
 ## Fork changes (unreleased)
 
+- Require Windows Credential Manager fingerprints for personal npm reviews.
+- Restrict review exceptions to verified local archives. Add optional admin-only policy and Windows guard to hold files open during use.
+
 - Require exact npm metadata and SHA-512 for review exceptions. Renew old approvals.
 - Enforce npm warnings by default, check local archives and support Windows administrator decisions.
 

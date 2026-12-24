@@ -74,4 +74,4 @@ MIT. See [LICENSE](LICENSE) for details.
 
 [Fork-specific npm version review](docs/VERSION_REVIEW.md)
 
-The npm hook blocks warnings by default. User or Windows administrator approval can cover missing Scorecard data. Renew pre-hash reviews. Use npm install ./mekiki+example+1.2.3.tgz to recheck the downloaded bytes.
+Windows review exceptions require a verified local .tgz. Use download, then guard, and run the displayed command in a second terminal. Renew previous personal approvals.
