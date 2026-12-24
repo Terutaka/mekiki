@@ -4,10 +4,12 @@ import datetime
 import getpass
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 CHECKS = set("""existence typosquatting package_status archive_status
 repository_backlink slopsquatting known_vulnerabilities openssf_scorecard
@@ -96,16 +98,47 @@ def review(root, package, version, action, reason=None, confirm=None):
     return entry
 
 
+def download(root, package, version, destination):
+    entry = review(root, package, version, "check")
+    if entry["decision"] != "approved":
+        return entry
+    target = destination / (package.lstrip("@").replace("/", "-") + "-" + version + ".tgz")
+    if target.exists():
+        raise FileExistsError(str(target))
+    npm = "npm.cmd" if os.name == "nt" else "npm"
+    with tempfile.TemporaryDirectory(dir=destination) as directory:
+        proc = subprocess.run(
+            [npm, "pack", entry["name"], "--ignore-scripts", "--json",
+             "--registry=https://registry.npmjs.org/", "--dry-run=false"],
+            cwd=directory, capture_output=True, encoding="utf8", timeout=120, check=True)
+        item, = json.loads(proc.stdout)
+        if (item["name"], item["version"], item["filename"]) != (package, version, target.name):
+            raise ValueError("Unexpected npm archive")
+        archive = Path(directory) / target.name
+        if archive.is_symlink() or not archive.is_file():
+            raise ValueError("Missing npm archive")
+        # Publish only a complete file. Never replace an existing download.
+        if os.name == "nt":
+            archive.rename(target)
+        else:
+            os.link(archive, target)
+    return dict(entry, archive=str(target))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["approve", "check", "revoke"])
+    parser.add_argument("action", choices=["approve", "check", "revoke", "download"])
     parser.add_argument("package")
     parser.add_argument("version")
     parser.add_argument("--reason")
     parser.add_argument("--confirm")
     args = parser.parse_args()
     try:
-        result = review(Path.home() / ".mekiki" / "human-reviews", **vars(args))
+        root = Path.home() / ".mekiki" / "human-reviews"
+        if args.action == "download":
+            result = download(root, args.package, args.version, Path.cwd())
+        else:
+            result = review(root, **vars(args))
     except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError) as exc:
         print("Review unavailable:", exc, file=sys.stderr)
         return 2

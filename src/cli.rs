@@ -510,13 +510,16 @@ pub async fn run() -> ExitCode {
             if plan.targets.is_empty() && plan.policy_blocks.is_empty() {
                 return hook_allow(&format);
             }
-            let reports = match verify_hook_packages(&engine, plan.targets).await {
+            let version = pinned_npm_version(&command, &plan.targets);
+            let reports = match verify_hook_packages(&engine, plan.targets, version.clone()).await {
                 Ok(r) => r,
                 Err(e) => {
                     return hook_input_error(&scrub_secrets(&e.to_string()), fail_closed, &format);
                 }
             };
-            let mut decision = evaluate_hook_reports(reports, strict, fail_closed);
+            let reviewed = matches!(reports.as_slice(), [report] if version.as_deref()
+                .is_some_and(|v| crate::mcp::review::status(report, v) == "approved"));
+            let mut decision = evaluate_hook_reports(reports, strict && !reviewed, fail_closed);
             decision.blocked.extend(plan.policy_blocks);
             decision.allowed = decision.blocked.is_empty();
             emit_hook_decision(&decision, &format, json)
@@ -1053,14 +1056,69 @@ fn hook_input_error(message: &str, fail_closed: bool, format: &str) -> ExitCode 
     emit_hook_decision(&decision, format, false)
 }
 
+// Only a single, literal package spec can use the local review. The general
+// hook parser deduplicates targets and discards version constraints.
+fn pinned_npm_version(command: &str, targets: &[HookPackage]) -> Option<String> {
+    let [target] = targets else { return None };
+    if target.ecosystem != "npm" {
+        return None;
+    }
+    let parts: Vec<_> = command.split_ascii_whitespace().collect();
+    let ["npm", "install" | "i" | "add", spec] = parts.as_slice() else {
+        return None;
+    };
+    let (package, version) = spec.rsplit_once('@')?;
+    if package != target.package
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+    {
+        return None;
+    }
+    let core = version.split('-').next()?;
+    let mut numbers = core.split('.');
+    if !(0..3).all(|_| {
+        numbers
+            .next()
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    }) || numbers.next().is_some()
+    {
+        return None;
+    }
+    Some(version.to_owned())
+}
+
+#[test]
+fn review_requires_single_pinned_spec() {
+    let targets = [HookPackage {
+        ecosystem: "npm".into(),
+        package: "@demo/core".into(),
+    }];
+    assert_eq!(
+        pinned_npm_version("npm install @demo/core@1.2.3", &targets).as_deref(),
+        Some("1.2.3")
+    );
+    for cmd in [
+        "npm i @demo/core@latest",
+        "npm i @demo/core@^1.2.3",
+        "npm i @demo/core@1.2.3 @demo/core",
+        "npm i other@1.2.3",
+        "npm i @demo/core@1.2.3;echo",
+    ] {
+        assert_eq!(pinned_npm_version(cmd, &targets), None);
+    }
+}
+
 async fn verify_hook_packages(
     engine: &Engine,
     targets: Vec<HookPackage>,
+    version: Option<String>,
 ) -> Result<Vec<VerifyReport>, EngineError> {
     let mut slots: Vec<Option<VerifyReport>> = (0..targets.len()).map(|_| None).collect();
     let semaphore = Arc::new(tokio::sync::Semaphore::new(8));
     let mut set = tokio::task::JoinSet::new();
     for (idx, target) in targets.into_iter().enumerate() {
+        let version = version.clone();
         let engine = Engine::with_cache(engine.cfg.clone(), Arc::clone(&engine.cache));
         let semaphore = Arc::clone(&semaphore);
         set.spawn(async move {
@@ -1075,7 +1133,7 @@ async fn verify_hook_packages(
                     target: target.package,
                     ecosystem: Some(target.ecosystem),
                     repo: None,
-                    version: None,
+                    version,
                 })
                 .await;
             (idx, ecosystem, package, result)

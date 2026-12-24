@@ -2,6 +2,8 @@
 
 ## Fork changes (unreleased)
 
+- Download user-reviewed npm archives and reuse the exact review in strict single-package npm hooks.
+
 - Show the independent human review decision for versioned npm verification over stdio.
 - Add a Windows GNU build script and tests for approval scope, revocation and invalid records.
 

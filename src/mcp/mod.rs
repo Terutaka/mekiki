@@ -1,5 +1,5 @@
 pub mod http;
-mod review;
+pub(crate) mod review;
 pub mod stdio;
 
 use crate::audit::AuditTarget;

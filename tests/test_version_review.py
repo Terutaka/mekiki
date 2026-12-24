@@ -3,6 +3,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 from scripts.version_review import CHECKS, review, eligible, identity
+from scripts.version_review import download
+import json
 
 
 class ReviewTests(unittest.TestCase):
@@ -30,6 +32,42 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(self.decision("revoke"), "revoked")
         self.assertEqual(self.decision("check"), "unapproved")
         self.assertEqual(self.report["recommended_action"], "review_warnings")
+
+    @patch("scripts.version_review.subprocess.run")
+    def test_download_requires_current_approval(self, run):
+        def fetch(version="1.2.3"):
+            return download(self.root, "@demo/core", version, self.root)
+        self.assertEqual(fetch()["decision"], "unapproved")
+        self.decision()
+        self.assertEqual(fetch("1.2.4")["decision"], "unapproved")
+        self.decision("revoke")
+        self.assertEqual(fetch()["decision"], "unapproved")
+        self.decision()
+        self.report["risk_flags"].append("risk")
+        self.assertEqual(fetch()["decision"], "ineligible")
+        run.assert_not_called()
+
+    @patch("scripts.version_review.subprocess.run")
+    def test_pack_only_exact_archive(self, run):
+        self.decision()
+        name = "demo-core-1.2.3.tgz"
+        def pack(cmd, cwd, **kwargs):
+            self.assertEqual(cmd[1:3], ["pack", "@demo/core@1.2.3"])
+            self.assertIn("--ignore-scripts", cmd)
+            (Path(cwd) / name).write_bytes(b"archive")
+            return run.return_value
+        run.side_effect = pack
+        item = dict(name="@demo/core", version="1.2.4", filename=name)
+        run.return_value.stdout = json.dumps([item])
+        args = self.root, "@demo/core", "1.2.3", self.root
+        with self.assertRaises(ValueError):
+            download(*args)
+        self.assertFalse((self.root / name).exists())
+        item["version"] = "1.2.3"
+        run.return_value.stdout = json.dumps([item])
+        self.assertEqual(Path(download(*args)["archive"]).read_bytes(), b"archive")
+        with self.assertRaises(FileExistsError):
+            download(*args)
 
     def test_advisory_invalidates_even_after_recovery(self):
         self.decision()

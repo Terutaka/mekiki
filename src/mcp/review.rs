@@ -1,4 +1,4 @@
-//! Display a local decision alongside the original verification, on stdio only.
+//! Display a local decision alongside the original verification, for stdio and exact npm hook checks.
 use crate::verify::{VerifyReport, VerifyStatus};
 use regex::Regex;
 use serde::Deserialize;
@@ -108,7 +108,7 @@ fn decision(root: &Path, current: &VerifyReport, version: &str) -> &'static str 
     }
 }
 
-pub(super) fn status(current: &VerifyReport, version: &str) -> &'static str {
+pub(crate) fn status(current: &VerifyReport, version: &str) -> &'static str {
     dirs::home_dir().map_or("unavailable", |dir| {
         decision(&dir.join(".mekiki/human-reviews"), current, version)
     })
