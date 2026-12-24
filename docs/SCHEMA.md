@@ -400,8 +400,10 @@ The JSON contract follows semantic versioning, independent of the crate version:
 
 ## Local fork extension
 
-For npm oss_verify requests with a version, stdio adds human_review containing
-version, decision (approved, unapproved or ineligible), and scope (advisory_only).
-The upstream status and recommended_action remain authoritative and unchanged.
-
-The separate human_review.administrator field reports approved, unapproved, ineligible or unsupported. User records cannot populate this field.
+Explicit versioned npm reports can include npm_sha512 (128 lowercase hex
+characters). Stdio oss_verify adds human_review with version, scope
+(exact_npm_archive), decision, administrator and authorized (boolean).
+Decision values include approved, unapproved, stale, revoked_or_invalid,
+ineligible and unavailable. The administrator field can also be unsupported.
+The effective exception requires authorized=true. The original status and
+recommended_action remain independent. CLI download success includes archive.

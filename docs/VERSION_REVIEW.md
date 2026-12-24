@@ -1,7 +1,7 @@
 # Version review for npm
 
 This fork adds a local Python 3 CLI beside the read-only Mekiki server. Install
-Mekiki 2026.12.8 on PATH. Run from the root of the fork.
+the mekiki binary built from this branch on PATH. Run from the root of the fork.
 
 ```sh
 python scripts/version_review.py approve example 1.2.3 --confirm example@1.2.3 --reason "Reviewed the missing Scorecard result"
@@ -19,19 +19,28 @@ unavailable verifier cannot authorize a check. Revocation works offline.
 JSON includes the independent local decision and, for online operations, the
 original report. Exit 0 means the requested local decision succeeded, 1 means
 no approval and 2 indicates an error. This is not an installation command.
-Download requires npm on PATH. It rechecks the user approval and runs
+Download requires npm on PATH. It rechecks effective approval and runs
 npm pack with lifecycle scripts disabled. The archive field gives the saved
 .tgz path. Existing files are never overwritten. No install is performed.
 
-Use the hook binary built from this branch. A single literal command such as
-`npm install example@1.2.3` (also i or add) rechecks the version and user
-approval before allowing the missing Scorecard warning in strict mode.
-Ranges, extra arguments, compound commands and other warnings get no exception.
-The original report and registry policy blocks remain intact. Local .tgz
-paths are outside this hook's package checks. Approval identifies a registry
-package and version, not the contents of a local file. Only use with a trusted
-local account and registry. A process with write access to the user's review
-log can grant this exception.
+Enable this fork's hook in your client. For npm, even without --strict,
+warnings require review. Normal Pass results are still allowed. The exception
+requires an exact version, the same registry SHA-512, repository and tool,
+and only missing Scorecard data. Old reviews without a digest must be renewed.
+
+For direct registry commands, use literal positional specs such as
+`npm install example@1.2.3 other@2.0.0` (also i or add). Each package is
+checked separately. Use distinct names. Ranges, flags and compound commands
+are outside the supported approval syntax. A registry hook checks metadata,
+not the bytes npm later obtains. Use a trusted npm configuration.
+
+For byte verification, use the downloaded file in the current directory,
+for example `npm install ./mekiki+example+1.2.3.tgz`. For @demo/core the
+name is `mekiki+@demo+core+1.2.3.tgz`. Keep this name and install one archive
+at a time. The downloader compares SHA-512 before publication and the hook
+compares it again before allowing this command. The archive limit is 512 MiB.
+The hook cannot prevent changes after the check or control commands run
+outside the configured client. Use a trusted directory and account.
 
 Logs under ~/.mekiki/human-reviews contain account name, UTC time, package,
 version, reason and check results. Treat these as private local notes. This
@@ -60,13 +69,14 @@ On a Windows host with the default protected Program Files ACL, an administrator
 can review a request from a non-elevated CLI check. Inspect the package, version,
 repository and checks independently. A request is user-controlled input.
 Use a trusted copy of the script. Keep reasons free of confidential data.
-Run the first two commands as the requesting user, then the last command
+Run the check as the requesting user. Independently verify the SHA-512
+and set $digest to its lowercase hex value. Run the last command
 from an elevated PowerShell 7.2+ terminal with the absolute request path.
 
 ```powershell
 python scripts/version_review.py check example 1.2.3 | Set-Content -Encoding utf8NoBOM request.json
-./scripts/admin-review.ps1 approve example 1.2.3 'Missing score only' -Repository org/example -Request (Resolve-Path request.json).Path -WhatIf
-./scripts/admin-review.ps1 approve example 1.2.3 'Missing score only' -Repository org/example -Request 'C:\review\request.json'
+./scripts/admin-review.ps1 approve example 1.2.3 'Missing score only' -Repository org/example -Sha512 $digest -Request (Resolve-Path request.json).Path -WhatIf
+./scripts/admin-review.ps1 approve example 1.2.3 'Missing score only' -Repository org/example -Sha512 $digest -Request 'C:\review\request.json'
 ```
 
 Revoke offline with `./scripts/admin-review.ps1 revoke example 1.2.3 'Withdrawn'`.
@@ -75,4 +85,7 @@ users. Only use this on systems where ordinary users cannot write that directory
 The MCP server compares the newest record against each fresh verification.
 An additional warning immediately disqualifies the request for that check.
 A later clean recheck can match again until explicitly revoked. No install is
-performed. Administrator records are advisory only.
+performed. An administrator record for this version takes precedence.
+Revoked, unreadable or stale administrator records block the exception
+until a new administrator approval is issued. User revoke only cancels a
+user approval. Neither record overrides new warnings or integrity failures.

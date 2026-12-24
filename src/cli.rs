@@ -476,6 +476,18 @@ pub async fn run() -> ExitCode {
                 Err(e) => return hook_input_error(&e, fail_closed, &format),
             };
             let mut plan = extract_install_plan_with_policy(&command, &engine.cfg.policy.hook);
+            let archive = reviewed_archive(&command);
+            if let Some((package, _, _)) = &archive
+                && plan.targets.is_empty()
+                && plan.policy_blocks.len() == 1
+                && plan.policy_blocks[0].risk_flags == ["unverified_npm_archive"]
+            {
+                plan.policy_blocks.clear();
+                plan.targets.push(HookPackage {
+                    ecosystem: "npm".into(),
+                    package: package.clone(),
+                });
+            }
             let mut seen: std::collections::BTreeSet<_> = plan
                 .targets
                 .iter()
@@ -510,16 +522,56 @@ pub async fn run() -> ExitCode {
             if plan.targets.is_empty() && plan.policy_blocks.is_empty() {
                 return hook_allow(&format);
             }
-            let version = pinned_npm_version(&command, &plan.targets);
-            let reports = match verify_hook_packages(&engine, plan.targets, version.clone()).await {
+            let versions = if let Some((_, version, _)) = &archive {
+                vec![Some(version.clone())]
+            } else {
+                pinned_versions(&command, &plan.targets)
+            };
+            let deny_on_error = fail_closed || plan.targets.iter().any(|t| t.ecosystem == "npm");
+            let reports = match verify_hook_packages(&engine, plan.targets, versions.clone()).await
+            {
                 Ok(r) => r,
                 Err(e) => {
-                    return hook_input_error(&scrub_secrets(&e.to_string()), fail_closed, &format);
+                    return hook_input_error(
+                        &scrub_secrets(&e.to_string()),
+                        deny_on_error,
+                        &format,
+                    );
                 }
             };
-            let reviewed = matches!(reports.as_slice(), [report] if version.as_deref()
-                .is_some_and(|v| crate::mcp::review::status(report, v) == "approved"));
-            let mut decision = evaluate_hook_reports(reports, strict && !reviewed, fail_closed);
+            let mut decision = HookDecision {
+                allowed: false,
+                blocked: vec![],
+                warnings: vec![],
+                checked: vec![],
+            };
+            for (index, report) in reports.into_iter().enumerate() {
+                let reviewed = versions
+                    .get(index)
+                    .and_then(Option::as_deref)
+                    .is_some_and(|v| crate::mcp::review::authorized(&report, v));
+                let report_is_npm = report.ecosystem == "npm";
+                let require_pass = strict || report_is_npm;
+                if let Some((_, _, file)) = &archive
+                    && (!reviewed || !archive_matches(file, report.npm_sha512.as_deref()))
+                {
+                    decision.blocked.push(BlockedPackage {
+                        ecosystem: "npm".into(),
+                        package: report.target.clone(),
+                        status: VerifyStatus::Fail,
+                        risk_flags: vec!["unapproved_or_modified_archive".into()],
+                        summary: "Archive approval or SHA-512 mismatch".into(),
+                    });
+                }
+                let part = evaluate_hook_reports(
+                    vec![report],
+                    require_pass && !reviewed,
+                    fail_closed || report_is_npm,
+                );
+                decision.blocked.extend(part.blocked);
+                decision.warnings.extend(part.warnings);
+                decision.checked.extend(part.checked);
+            }
             decision.blocked.extend(plan.policy_blocks);
             decision.allowed = decision.blocked.is_empty();
             emit_hook_decision(&decision, &format, json)
@@ -1056,8 +1108,94 @@ fn hook_input_error(message: &str, fail_closed: bool, format: &str) -> ExitCode 
     emit_hook_decision(&decision, format, false)
 }
 
-// Only a single, literal package spec can use the local review. The general
-// hook parser deduplicates targets and discards version constraints.
+// Accept only the filename emitted by the downloader, in the current directory.
+fn reviewed_archive(command: &str) -> Option<(String, String, PathBuf)> {
+    static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+        r"^npm (?:i|install|add) (?:\./|\.\\)?(mekiki\+((?:@[a-z0-9][a-z0-9._-]*\+)?[a-z0-9][a-z0-9._-]*)\+([0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.-]+)?)\.tgz)$"
+    ).unwrap()
+    });
+    let m = PATTERN.captures(command.trim())?;
+    Some((
+        m[2].replace('+', "/"),
+        m[3].to_string(),
+        PathBuf::from(&m[1]),
+    ))
+}
+
+fn archive_matches(path: &std::path::Path, expected: Option<&str>) -> bool {
+    use sha2::{Digest, Sha512};
+    let Ok(meta) = path.symlink_metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > 512 * 1024 * 1024 {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hash = Sha512::new();
+    use std::io::Read;
+    let mut buf = [0u8; 32768];
+    let mut total = 0;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n as u64;
+                if total > meta.len() {
+                    return false;
+                }
+                hash.update(&buf[..n]);
+            }
+            Err(_) => return false,
+        }
+    }
+    total == meta.len() && expected == Some(hex::encode(hash.finalize()).as_str())
+}
+
+fn pinned_versions(command: &str, targets: &[HookPackage]) -> Vec<Option<String>> {
+    let parts: Vec<_> = command.split_ascii_whitespace().collect();
+    if let ["npm", "i" | "install" | "add", specs @ ..] = parts.as_slice()
+        && specs.len() == targets.len()
+    {
+        return specs
+            .iter()
+            .zip(targets)
+            .map(|(spec, target)| {
+                pinned_npm_version(&format!("npm i {spec}"), std::slice::from_ref(target))
+            })
+            .collect();
+    }
+    vec![None; targets.len()]
+}
+
+#[test]
+fn archive_and_group_scope() {
+    let (name, version, _) = reviewed_archive("npm i ./mekiki+@demo+core+1.2.3.tgz").unwrap();
+    assert_eq!((name, version), ("@demo/core".into(), "1.2.3".into()));
+    assert!(reviewed_archive("npm i ./other.tgz").is_none());
+    let archive_plan = crate::hook::extract_install_plan("npm i ./mekiki+@demo+core+1.2.3.tgz");
+    assert!(archive_plan.targets.is_empty());
+    assert_eq!(archive_plan.policy_blocks.len(), 1);
+    assert_eq!(
+        archive_plan.policy_blocks[0].risk_flags,
+        ["unverified_npm_archive"]
+    );
+    let file = tempfile::NamedTempFile::new().unwrap();
+    use sha2::{Digest, Sha512};
+    let digest = hex::encode(Sha512::digest(b""));
+    assert!(archive_matches(file.path(), Some(&digest)));
+    std::fs::write(file.path(), b"edited").unwrap();
+    assert!(!archive_matches(file.path(), Some(&digest)));
+    let cmd = "npm i demo@1.2.3 other@2.3.4";
+    let plan = crate::hook::extract_install_plan(cmd);
+    assert_eq!(
+        pinned_versions(cmd, &plan.targets),
+        vec![Some("1.2.3".into()), Some("2.3.4".into())]
+    );
+}
+
 fn pinned_npm_version(command: &str, targets: &[HookPackage]) -> Option<String> {
     let [target] = targets else { return None };
     if target.ecosystem != "npm" {
@@ -1112,13 +1250,13 @@ fn review_requires_single_pinned_spec() {
 async fn verify_hook_packages(
     engine: &Engine,
     targets: Vec<HookPackage>,
-    version: Option<String>,
+    versions: Vec<Option<String>>,
 ) -> Result<Vec<VerifyReport>, EngineError> {
     let mut slots: Vec<Option<VerifyReport>> = (0..targets.len()).map(|_| None).collect();
     let semaphore = Arc::new(tokio::sync::Semaphore::new(8));
     let mut set = tokio::task::JoinSet::new();
     for (idx, target) in targets.into_iter().enumerate() {
-        let version = version.clone();
+        let version = versions.get(idx).cloned().flatten();
         let engine = Engine::with_cache(engine.cfg.clone(), Arc::clone(&engine.cache));
         let semaphore = Arc::clone(&semaphore);
         set.spawn(async move {
@@ -1150,6 +1288,7 @@ async fn verify_hook_packages(
                     _ => scrub_secrets(&package),
                 };
                 VerifyReport {
+                    npm_sha512: None,
                     target: redacted_target,
                     ecosystem,
                     resolved_repo: None,

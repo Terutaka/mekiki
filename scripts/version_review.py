@@ -46,6 +46,8 @@ def verify(package, version):
 
 
 def eligible(report, package):
+    if not re.fullmatch("[0-9a-f]{128}", report.get("npm_sha512") or ""):
+        return False
     if (report["target"] != package or report["ecosystem"] != "npm"
             or not report["resolved_repo"] or report["risk_flags"] != []
             or report["status"] != "Warn" or report["recommended_action"] != "review_warnings"):
@@ -78,13 +80,19 @@ def review(root, package, version, action, reason=None, confirm=None):
     else:
         tool, report = verify(package, version)
         entry.update(tool=tool, report=report, decision="unapproved")
-        if eligible(report, package):
+        policy = report.get("human_review", {})
+        if eligible(report, package) and policy.get("version") == version:
+            if policy.get("administrator") == "approved" and policy.get("authorized") is True:
+                return dict(entry, decision="approved", authority="administrator")
+            if policy.get("administrator") not in ("unsupported", "unapproved"):
+                return dict(entry, decision="administrator_blocked")
             if action == "approve":
                 if confirm != name or not (reason or "").strip():
                     raise ValueError("Confirm the exact package@version and provide a reason")
                 entry.update(decision="approved", reason=reason)
-            elif (last and last["decision"] == "approved" and last["tool"] == tool
+            elif (policy.get("authorized") is True and last and last["decision"] == "approved" and last["tool"] == tool
                   and last["report"]["resolved_repo"] == report["resolved_repo"]
+                  and last["report"].get("npm_sha512") == report["npm_sha512"]
                   and eligible(last["report"], package)):
                 entry.update(decision="approved", reason=last["reason"], actor=last["actor"], time=last["time"])
         else:
@@ -102,7 +110,8 @@ def download(root, package, version, destination):
     entry = review(root, package, version, "check")
     if entry["decision"] != "approved":
         return entry
-    target = destination / (package.lstrip("@").replace("/", "-") + "-" + version + ".tgz")
+    packed = package.lstrip("@").replace("/", "-") + "-" + version + ".tgz"
+    target = destination / ("mekiki+" + package.replace("/", "+") + "+" + version + ".tgz")
     if target.exists():
         raise FileExistsError(str(target))
     npm = "npm.cmd" if os.name == "nt" else "npm"
@@ -112,11 +121,23 @@ def download(root, package, version, destination):
              "--registry=https://registry.npmjs.org/", "--dry-run=false"],
             cwd=directory, capture_output=True, encoding="utf8", timeout=120, check=True)
         item, = json.loads(proc.stdout)
-        if (item["name"], item["version"], item["filename"]) != (package, version, target.name):
+        if (item["name"], item["version"], item["filename"]) != (package, version, packed):
             raise ValueError("Unexpected npm archive")
-        archive = Path(directory) / target.name
+        archive = Path(directory) / packed
         if archive.is_symlink() or not archive.is_file():
             raise ValueError("Missing npm archive")
+        if archive.stat().st_size > 512 * 1024 * 1024:
+            raise ValueError("Archive exceeds 512 MiB")
+        digest = hashlib.sha512()
+        with archive.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(65536), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != entry["report"]["npm_sha512"]:
+            raise ValueError("Downloaded SHA-512 differs from approval")
+        current = review(root, package, version, "check")
+        if (current["decision"] != "approved" or current["report"]["npm_sha512"] != digest.hexdigest()
+                or current["report"]["resolved_repo"] != entry["report"]["resolved_repo"]):
+            raise ValueError("Approval changed while downloading")
         # Publish only a complete file. Never replace an existing download.
         if os.name == "nt":
             archive.rename(target)

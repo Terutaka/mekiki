@@ -39,6 +39,8 @@ pub struct VerifyCheck {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct VerifyReport {
+    #[serde(default)]
+    pub npm_sha512: Option<String>,
     pub target: String,
     pub ecosystem: String,
     pub resolved_repo: Option<String>,
@@ -61,7 +63,11 @@ impl Serialize for VerifyReport {
     where
         S: serde::Serializer,
     {
-        let mut state = serializer.serialize_struct("VerifyReport", 8)?;
+        let mut state = serializer
+            .serialize_struct("VerifyReport", 8 + usize::from(self.npm_sha512.is_some()))?;
+        if let Some(hash) = &self.npm_sha512 {
+            state.serialize_field("npm_sha512", hash)?;
+        }
         state.serialize_field("target", &self.target)?;
         state.serialize_field("ecosystem", &self.ecosystem)?;
         state.serialize_field("resolved_repo", &self.resolved_repo)?;
@@ -545,6 +551,7 @@ pub fn evaluate_verification(input: VerificationInput<'_>) -> VerifyReport {
         warns
     );
     VerifyReport {
+        npm_sha512: None,
         target: input.target.to_owned(),
         ecosystem: input.ecosystem.to_owned(),
         resolved_repo: input.resolved_repo.map(str::to_owned),

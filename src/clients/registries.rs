@@ -507,6 +507,68 @@ fn parse_npm_latest(
     }
 }
 
+pub(crate) async fn npm_version(
+    cfg: &RuntimeConfig,
+    package: &str,
+    version: &str,
+) -> Result<(RegistryInfo, Option<String>), ClientError> {
+    if !online(cfg.privacy)
+        || !version.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        || !version
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".+-".contains(&c))
+    {
+        return Err(ClientError::Invalid(
+            "Exact online npm version required".into(),
+        ));
+    }
+    let url = format!(
+        "https://registry.npmjs.org/{}/{}",
+        url_encode(package),
+        url_encode(version)
+    );
+    let c = client(cfg)?;
+    let stats_url = format!(
+        "https://api.npmjs.org/downloads/point/last-month/{}",
+        url_encode(package)
+    );
+    let (meta, stats) = tokio::join!(
+        c.get_json::<Value>(&url, None),
+        c.get_json::<Value>(&stats_url, None)
+    );
+    let (mut info, hash) = parse_npm_version(package, version, &meta?)?;
+    info.downloads_recent = stats.ok().and_then(|v| v["downloads"].as_u64());
+    Ok((info, hash))
+}
+
+fn parse_npm_version(
+    package: &str,
+    version: &str,
+    meta: &Value,
+) -> Result<(RegistryInfo, Option<String>), ClientError> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    if meta["name"] != package || meta["version"] != version {
+        return Err(ClientError::Decode("npm identity mismatch".into()));
+    }
+    let digest = meta["dist"]["integrity"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("sha512-"))
+        .and_then(|s| STANDARD.decode(s).ok())
+        .filter(|bytes| bytes.len() == 64)
+        .map(hex::encode);
+    Ok((parse_npm_latest(package, meta, None), digest))
+}
+
+#[test]
+fn exact_registry_metadata() {
+    let meta = serde_json::json!({"name":"demo","version":"1.0.0","scripts":{"postinstall":"example"},
+        "dist":{"integrity":format!("sha512-{}==", "A".repeat(86))}});
+    let (info, digest) = parse_npm_version("demo", "1.0.0", &meta).unwrap();
+    assert!(!info.install_hooks.is_empty());
+    assert_eq!(digest.unwrap(), "0".repeat(128));
+    assert!(parse_npm_version("demo", "1.0.1", &meta).is_err());
+}
+
 async fn npm_lookup(c: &SafeHttpClient, package: &str) -> Result<RegistryInfo, ClientError> {
     let encoded = url_encode(package);
     let url = format!("https://registry.npmjs.org/{encoded}");

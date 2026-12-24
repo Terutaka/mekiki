@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+(?:-[a-z0-9-]+(?:\.[a-z0-9-]+)*)?$')][string]$Version,
     [Parameter(Mandatory)][ValidateLength(1,500)][string]$Reason,
     [string]$Repository,
+    [string]$Sha512,
     [string]$Request
 )
 $ErrorActionPreference = 'Stop'
@@ -37,7 +38,7 @@ if ($Action -eq 'approve') {
     }
     $review = [IO.File]::ReadAllText($Request) | ConvertFrom-Json -AsHashtable -Depth 10
     $report = $review.report
-    if ($review.name -cne $name -or $review.tool -cne '2026.12.8' -or $review.decision -cne 'approved' -or
+    if ($review.name -cne $name -or $review.tool -cne '2026.12.8' -or $Sha512 -cnotmatch '^[a-f0-9]{128}$' -or $report.npm_sha512 -cne $Sha512 -or
         $report.target -cne $Package -or $report.ecosystem -cne 'npm' -or $report.resolved_repo -cne $Repository -or
         $report.status -cne 'Warn' -or $report.recommended_action -cne 'review_warnings' -or
         $report.risk_flags.Count -ne 0 -or $report.checks.Count -ne 11) { throw 'Request mismatch' }

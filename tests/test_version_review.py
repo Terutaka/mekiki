@@ -5,6 +5,7 @@ from unittest.mock import patch
 from scripts.version_review import CHECKS, review, eligible, identity
 from scripts.version_review import download
 import json
+import hashlib
 
 
 class ReviewTests(unittest.TestCase):
@@ -13,7 +14,9 @@ class ReviewTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.score = dict(name="openssf_scorecard", status="Warn", detail="scorecard data unavailable")
-        self.report = dict(target="@demo/core", ecosystem="npm", resolved_repo="demo/core",
+        self.report = dict(npm_sha512=hashlib.sha512(b"archive").hexdigest(),
+                           human_review=dict(version="1.2.3", administrator="unsupported", authorized=True),
+                           target="@demo/core", ecosystem="npm", resolved_repo="demo/core",
                            status="Warn", recommended_action="review_warnings", risk_flags=[],
                            checks=[self.score] + [dict(name=n, status="Pass") for n in
                                                  sorted(CHECKS - {"openssf_scorecard"})])
@@ -22,6 +25,7 @@ class ReviewTests(unittest.TestCase):
         self.addCleanup(stub.stop)
 
     def decision(self, action="approve", version="1.2.3"):
+        self.report["human_review"]["version"] = version
         entry = review(self.root, "@demo/core", version, action, "reviewed", "@demo/core@1.2.3")
         return entry["decision"]
 
@@ -36,6 +40,7 @@ class ReviewTests(unittest.TestCase):
     @patch("scripts.version_review.subprocess.run")
     def test_download_requires_current_approval(self, run):
         def fetch(version="1.2.3"):
+            self.report["human_review"]["version"] = version
             return download(self.root, "@demo/core", version, self.root)
         self.assertEqual(fetch()["decision"], "unapproved")
         self.decision()
@@ -54,8 +59,9 @@ class ReviewTests(unittest.TestCase):
         def pack(cmd, cwd, **kwargs):
             self.assertEqual(cmd[1:3], ["pack", "@demo/core@1.2.3"])
             self.assertIn("--ignore-scripts", cmd)
-            (Path(cwd) / name).write_bytes(b"archive")
+            (Path(cwd) / name).write_bytes(payload)
             return run.return_value
+        payload = b"changed"
         run.side_effect = pack
         item = dict(name="@demo/core", version="1.2.4", filename=name)
         run.return_value.stdout = json.dumps([item])
@@ -65,7 +71,12 @@ class ReviewTests(unittest.TestCase):
         self.assertFalse((self.root / name).exists())
         item["version"] = "1.2.3"
         run.return_value.stdout = json.dumps([item])
-        self.assertEqual(Path(download(*args)["archive"]).read_bytes(), b"archive")
+        with self.assertRaisesRegex(ValueError, "SHA-512"):
+            download(*args)
+        payload = b"archive"
+        target = Path(download(*args)["archive"])
+        self.assertEqual(target.name, "mekiki+@demo+core+1.2.3.tgz")
+        self.assertEqual(target.read_bytes(), b"archive")
         with self.assertRaises(FileExistsError):
             download(*args)
 
@@ -91,6 +102,15 @@ class ReviewTests(unittest.TestCase):
                 identity("demo", version)
         with self.assertRaises(ValueError):
             self.decision("approve", "1.2.3-rc.2")
+
+    def test_digest_and_administrator(self):
+        self.decision()
+        self.report["npm_sha512"] = "a" * 128
+        self.assertEqual(self.decision("check"), "unapproved")
+        self.report["human_review"]["administrator"] = "approved"
+        self.assertEqual(self.decision("check"), "approved")
+        self.report["human_review"]["administrator"] = "revoked_or_invalid"
+        self.assertEqual(self.decision("check"), "administrator_blocked")
 
     def test_repository_changed(self):
         self.decision()

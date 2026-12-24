@@ -74,4 +74,4 @@ MIT. See [LICENSE](LICENSE) for details.
 
 [Fork-specific npm version review](docs/VERSION_REVIEW.md)
 
-The fork reports local human reviews for versioned npm checks over stdio. Use `python scripts/version_review.py download example 1.2.3` after approval for missing Scorecard data. The fork's hook rechecks the review for `npm install example@1.2.3`.
+The npm hook blocks warnings by default. User or Windows administrator approval can cover missing Scorecard data. Renew pre-hash reviews. Use npm install ./mekiki+example+1.2.3.tgz to recheck the downloaded bytes.

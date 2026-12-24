@@ -1308,7 +1308,21 @@ fn detect_policy_blocks(
         }
     }
     for token in scan_tokens {
-        if is_remote_spec(token) {
+        let lower = token.to_ascii_lowercase();
+        if ecosystem == "npm"
+            && !is_remote_spec(token)
+            && remote_source_in_version(token).is_none()
+            && (lower.ends_with(".tgz") || lower.ends_with(".tar.gz"))
+        {
+            push_policy_block(
+                blocks,
+                seen,
+                ecosystem,
+                token,
+                "unverified_npm_archive",
+                "Use a reviewed mekiki archive".into(),
+            );
+        } else if is_remote_spec(token) {
             push_policy_block(
                 blocks,
                 seen,

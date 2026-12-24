@@ -99,6 +99,27 @@ impl Engine {
             TargetKind::Package(p) => p.clone(),
             TargetKind::Repo(s) => s.rsplit('/').next().unwrap_or(s.as_str()).to_owned(),
         };
+        let pinned = if matches!(explicit, VerifyEcosystem::Npm)
+            && let Some(version) = requested_version
+            && self.cfg.privacy != PrivacyProfile::Offline
+        {
+            let exact =
+                clients::registries::npm_version(&self.cfg, &upfront_package_name, version).await;
+            // Keep advisory evidence even when the registry is down. Never substitute latest.
+            Some(exact.unwrap_or_else(|_| {
+                (
+                    RegistryInfo {
+                        package: upfront_package_name.clone(),
+                        ecosystem: "npm".to_owned(),
+                        fetch_attempted: false,
+                        ..Default::default()
+                    },
+                    None,
+                )
+            }))
+        } else {
+            None
+        };
         let upfront_parallel =
             !matches!(explicit, VerifyEcosystem::Auto) && resolved_repo.is_some();
         let mut prefetched_registry: Option<RegistryInfo> = None;
@@ -114,6 +135,9 @@ impl Engine {
             let deps_eco = verify_deps_ecosystem(explicit, None);
             let github_lookup = clients::github::lookup_repo(&self.cfg, &self.cache, &slug);
             let registry_lookup = async {
+                if let Some((info, _)) = &pinned {
+                    return Some(info.clone());
+                }
                 match registry_eco_for_explicit(explicit) {
                     Some(e) => clients::registries::lookup(
                         &self.cfg,
@@ -228,6 +252,9 @@ impl Engine {
         } else {
             let deps_eco: &str = verify_deps_ecosystem(explicit, inferred);
             let registry_fut = async {
+                if let Some((info, _)) = &pinned {
+                    return Some(info.clone());
+                }
                 match registry_eco {
                     Some(e) => {
                         clients::registries::lookup(&self.cfg, &self.cache, e, &package_name)
@@ -308,7 +335,7 @@ impl Engine {
             .flatten();
         }
 
-        Ok(verify::evaluate_verification(VerificationInput {
+        let mut report = verify::evaluate_verification(VerificationInput {
             target: params.target.trim(),
             ecosystem: &eco_label,
             resolved_repo: resolved_repo.as_deref(),
@@ -319,7 +346,16 @@ impl Engine {
             offline: self.cfg.privacy == PrivacyProfile::Offline,
             repo_lookup_failed,
             policy: &self.cfg.policy,
-        }))
+        });
+        if let Some((info, hash)) = pinned {
+            report.npm_sha512 = hash;
+            if !info.exists {
+                report.status = VerifyStatus::Fail;
+                report.risk_flags.push("npm_version_unverified".into());
+                report.summary = "Could not verify exact npm version".into();
+            }
+        }
+        Ok(report)
     }
 
     pub async fn audit(

@@ -2,6 +2,9 @@
 
 ## Fork changes (unreleased)
 
+- Require exact npm metadata and SHA-512 for review exceptions. Renew old approvals.
+- Enforce npm warnings by default, check local archives and support Windows administrator decisions.
+
 - Download user-reviewed npm archives and reuse the exact review in strict single-package npm hooks.
 
 - Show the independent human review decision for versioned npm verification over stdio.

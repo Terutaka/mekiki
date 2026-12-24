@@ -35,7 +35,11 @@ struct Entry {
 }
 
 fn eligible(report: &VerifyReport) -> bool {
-    report.status == VerifyStatus::Warn
+    report
+        .npm_sha512
+        .as_ref()
+        .is_some_and(|s| s.len() == 128 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+        && report.status == VerifyStatus::Warn
         && report.ecosystem == "npm"
         && report.resolved_repo.as_ref().is_some_and(|s| !s.is_empty())
         && report.risk_flags.is_empty()
@@ -59,6 +63,7 @@ fn matches(entry: &Entry, name: &str, current: &VerifyReport) -> bool {
         && !entry.actor.trim().is_empty()
         && !entry.time.trim().is_empty()
         && !entry.reason.trim().is_empty()
+        && entry.report.npm_sha512 == current.npm_sha512
         && entry.report.target == current.target
         && entry.report.resolved_repo == current.resolved_repo
         && eligible(&entry.report)
@@ -100,11 +105,30 @@ fn decision(root: &Path, current: &VerifyReport, version: &str) -> &'static str 
     }
     let name = format!("{}@{}", current.target, version);
     let key = hex::encode(Sha256::digest(name.as_bytes()));
-    let entry = last_entry(&root.join(format!("{key}.jsonl")));
+    let path = root.join(format!("{key}.jsonl"));
+    if matches!(path.try_exists(), Ok(false)) {
+        return "unapproved";
+    }
+    let entry = last_entry(&path);
+    if entry.is_none() {
+        return "revoked_or_invalid";
+    }
     if entry.is_some_and(|e| matches(&e, &name, current)) {
         "approved"
     } else {
-        "unapproved"
+        "stale"
+    }
+}
+
+pub(crate) fn authorized(current: &VerifyReport, version: &str) -> bool {
+    effective(admin_status(current, version), status(current, version))
+}
+
+fn effective(admin: &str, user: &str) -> bool {
+    match admin {
+        "approved" => true,
+        "unsupported" | "unapproved" => user == "approved",
+        _ => false,
     }
 }
 
@@ -132,8 +156,18 @@ mod tests {
     use super::*;
     use crate::verify::VerifyCheck;
     #[test]
-    fn local_decision_never_changes_installation_policy() {
+    fn administrator_precedence() {
+        assert!(effective("approved", "unapproved"));
+        assert!(effective("unsupported", "approved"));
+        assert!(effective("unapproved", "approved"));
+        assert!(!effective("revoked_or_invalid", "approved"));
+        assert!(!effective("stale", "approved"));
+        assert!(!effective("unapproved", "unapproved"));
+    }
+    #[test]
+    fn review_preserves_report_and_requires_current_digest() {
         let mut report = VerifyReport {
+            npm_sha512: Some("a".repeat(128)),
             target: "example".into(),
             ecosystem: "npm".into(),
             resolved_repo: Some("org/project".into()),
@@ -164,6 +198,9 @@ mod tests {
             time: "now".into(),
         };
         assert!(matches(&entry, name, &report));
+        report.npm_sha512 = Some("b".repeat(128));
+        assert!(!matches(&entry, name, &report));
+        report.npm_sha512 = entry.report.npm_sha512.clone();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(format!(
             "{}.jsonl",

@@ -187,7 +187,10 @@ pub async fn signal_for_version(
         ),
         None => format!("depsdev:{eco}:{package}:{}", repo_slug.unwrap_or_default()),
     };
-    if let Some(v) = parse_cached::<Option<DepsDevSignal>>(cache, &key)? {
+    // Never reuse a cached clean verdict to admit an exact npm version.
+    if let Some(v) = parse_cached::<Option<DepsDevSignal>>(cache, &key)?
+        && (eco != "npm" || version.is_none() || v.as_ref().is_some_and(|s| s.vuln_count > 0))
+    {
         return Ok(v);
     }
     let c = client(cfg)?;

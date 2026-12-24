@@ -371,7 +371,8 @@ async fn run_verify(engine: &Engine, arguments: Value, stdio: bool) -> Result<Va
         response["human_review"] = json!({
             "version": version,
             "decision": review::status(&result, version),
-            "scope": "advisory_only",
+            "scope": "exact_npm_archive",
+            "authorized": review::authorized(&result,version),
             "administrator": review::admin_status(&result,version)
         });
     }

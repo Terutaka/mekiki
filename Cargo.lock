@@ -921,6 +921,7 @@ name = "mekiki"
 version = "2026.12.8"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "clap",
  "dirs",
  "flate2",

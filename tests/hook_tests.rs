@@ -30,6 +30,7 @@ fn report(
         })
         .unwrap_or_default();
     VerifyReport {
+        npm_sha512: None,
         target: target.to_owned(),
         ecosystem: "npm".to_owned(),
         resolved_repo: None,

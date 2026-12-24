@@ -2105,6 +2105,7 @@ fn verify_report_serializes_recommended_action_for_each_status() {
         (VerifyStatus::Fail, "reject"),
     ] {
         let report = VerifyReport {
+            npm_sha512: None,
             target: "demo".into(),
             ecosystem: "crates".into(),
             resolved_repo: None,
